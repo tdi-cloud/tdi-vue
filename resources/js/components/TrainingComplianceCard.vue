@@ -8,7 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '@/components/ui/input';
 import { suggestSearch } from '@/lib/searchSuggestion';
 import axios from 'axios';
-import { CircleCheckBig, CircleX, Download, GraduationCap, LoaderCircle, Search, Users } from 'lucide-vue-next';
+import { ChartBarStacked, CircleCheckBig, CircleX, Download, GraduationCap, LoaderCircle, Search, Users } from 'lucide-vue-next';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import VueApexCharts from 'vue3-apexcharts';
 
@@ -30,6 +30,11 @@ interface ComplianceStats {
     not_trained: number;
     trained_percentage: number;
     not_trained_percentage: number;
+    /** Region filter the counts were computed for ('ALL' or empty = every region). */
+    region?: string | null;
+    regions?: string[];
+    regions_trained?: number[];
+    regions_not_trained?: number[];
 }
 
 const loading = ref(false);
@@ -140,12 +145,17 @@ const fetchStats = async () => {
 onMounted(() => {
     mountedAt = performance.now();
     fetchStats();
+    themeObserver = new MutationObserver(() => {
+        isDark.value = document.documentElement.classList.contains('dark');
+    });
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
 });
 
 onBeforeUnmount(() => {
     clearTimeout(revealTimer);
     activeFrames.forEach((frame) => cancelAnimationFrame(frame));
     activeFrames.clear();
+    themeObserver?.disconnect();
 });
 // Re-fetch kapag nagbago ang shared props
 watch(() => [props.target, props.region, props.selectedStatuses, props.office, props.year], fetchStats, { deep: true });
@@ -256,6 +266,126 @@ const chartOptions = {
         },
     },
 };
+
+/* ===================== PER-REGION MODAL ===================== */
+
+const showRegionModal = ref(false);
+
+interface RegionRow {
+    region: string;
+    trained: number;
+    notTrained: number;
+    total: number;
+    rate: number;
+}
+
+const hasRegionData = computed(() => (stats.value.regions?.length ?? 0) > 0);
+
+// When the dashboard is filtered to one region, the API still returns every
+// region (zeroed out), so only that region is shown instead of 17 empty bars.
+const regionRows = computed<RegionRow[]>(() => {
+    const { regions = [], regions_trained = [], regions_not_trained = [], region: filteredRegion } = stats.value;
+    const isSingleRegion = !!filteredRegion && filteredRegion !== 'ALL';
+
+    return regions
+        .map((region, i) => {
+            const trained = Math.max(0, Number(regions_trained[i]) || 0);
+            const notTrained = Math.max(0, Number(regions_not_trained[i]) || 0);
+            const total = trained + notTrained;
+            return { region, trained, notTrained, total, rate: total > 0 ? Math.round((trained / total) * 100) : 0 };
+        })
+        .filter((row) => !isSingleRegion || row.region === filteredRegion);
+});
+
+const regionTotals = computed(() =>
+    regionRows.value.reduce(
+        (sum, row) => ({ trained: sum.trained + row.trained, notTrained: sum.notTrained + row.notTrained, total: sum.total + row.total }),
+        { trained: 0, notTrained: 0, total: 0 },
+    ),
+);
+
+const regionChartHeight = computed(() => Math.max(220, regionRows.value.length * 34 + 70));
+
+// ApexCharts draws its own text in a dark grey by default, which disappears on
+// the dark background, so the chart follows the `dark` class on <html>.
+const isDark = ref(typeof document !== 'undefined' && document.documentElement.classList.contains('dark'));
+let themeObserver: MutationObserver | null = null;
+
+const regionSeries = computed(() => [
+    { name: 'With Training', data: regionRows.value.map((row) => row.trained) },
+    { name: 'No Training', data: regionRows.value.map((row) => row.notTrained) },
+]);
+
+const regionChartOptions = computed(() => {
+    const theme = isDark.value
+        ? { text: '#cbd5e1', strongText: '#f1f5f9', grid: 'rgba(148, 163, 184, 0.16)', tooltip: 'dark' as const }
+        : { text: '#475569', strongText: '#172033', grid: 'rgba(148, 163, 184, 0.24)', tooltip: 'light' as const };
+    const rows = regionRows.value;
+
+    return {
+        chart: {
+            type: 'bar' as const,
+            stacked: true,
+            fontFamily: 'inherit',
+            foreColor: theme.text,
+            toolbar: { show: false },
+            background: 'transparent',
+            animations: { enabled: !prefersReducedMotion, speed: 600 },
+        },
+        plotOptions: {
+            bar: {
+                horizontal: true,
+                barHeight: '62%',
+                borderRadius: 4,
+                borderRadiusApplication: 'end' as const,
+                borderRadiusWhenStacked: 'last' as const,
+                dataLabels: {
+                    hideOverflowingLabels: true,
+                    total: {
+                        enabled: true,
+                        offsetX: 6,
+                        formatter: (val: number) => Number(val).toLocaleString(),
+                        style: { fontSize: '11px', fontWeight: 800, color: theme.strongText },
+                    },
+                },
+            },
+        },
+        colors: ['#10B981', '#38BDF8'],
+        dataLabels: {
+            enabled: true,
+            style: { fontSize: '10px', fontWeight: 700, colors: ['#FFFFFF', '#0C4A6E'] },
+            dropShadow: { enabled: false },
+            formatter: (val: number) => (val > 0 ? Number(val).toLocaleString() : ''),
+        },
+        xaxis: {
+            categories: rows.map((row) => row.region),
+            labels: {
+                style: { fontSize: '11px', colors: theme.text },
+                formatter: (val: string | number) => Number(val).toLocaleString(),
+            },
+            axisBorder: { show: false },
+            axisTicks: { show: false },
+        },
+        yaxis: {
+            labels: { style: { fontSize: '12px', fontWeight: 700, colors: theme.text } },
+        },
+        grid: { borderColor: theme.grid, strokeDashArray: 3, xaxis: { lines: { show: true } }, yaxis: { lines: { show: false } } },
+        legend: { position: 'top' as const, horizontalAlign: 'center' as const, fontSize: '12px', fontWeight: 700, labels: { colors: theme.text } },
+        tooltip: {
+            theme: theme.tooltip,
+            shared: true,
+            intersect: false,
+            x: {
+                formatter: (_val: unknown, opts?: { dataPointIndex?: number }) => {
+                    const row = rows[opts?.dataPointIndex ?? -1];
+                    return row ? `${row.region} · ${row.total.toLocaleString()} employees · ${row.rate}% with training` : String(_val ?? '');
+                },
+            },
+            y: { formatter: (val: number) => `${Number(val).toLocaleString()} employees` },
+        },
+        fill: { opacity: 1 },
+    };
+});
 </script>
 
 <template>
@@ -275,6 +405,16 @@ const chartOptions = {
                 <span class="tcc-icon relative inline-flex"><GraduationCap class="h-4 w-4" /></span> Employees Training Compliance Rate
                 <LoaderCircle v-if="loading" class="h-3.5 w-3.5 animate-spin text-blue-500" />
             </h2>
+            <button
+                type="button"
+                class="tcc-reveal ml-auto inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-bold text-emerald-700 transition-[background-color,border-color,transform] duration-200 ease-out hover:-translate-y-px hover:border-emerald-300 hover:bg-emerald-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:pointer-events-none disabled:opacity-50 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:border-emerald-700 dark:hover:bg-emerald-900/50"
+                style="--tcc-delay: 200ms"
+                :disabled="!hasRegionData || loadError"
+                title="Show With / No Training counts per region"
+                @click="showRegionModal = true"
+            >
+                <ChartBarStacked class="h-3.5 w-3.5" /> By Region
+            </button>
         </div>
 
         <!-- CONTENT -->
@@ -432,6 +572,60 @@ const chartOptions = {
                         <Download class="mr-1 h-4 w-4" /> Download CSV
                     </Button>
                 </div>
+            </DialogContent>
+        </Dialog>
+
+        <!-- PER-REGION MODAL -->
+        <Dialog :open="showRegionModal" @update:open="showRegionModal = $event">
+            <DialogContent class="flex max-h-[90vh] w-[95vw] !max-w-6xl flex-col gap-3 overflow-hidden !rounded-2xl">
+                <DialogHeader class="shrink-0">
+                    <DialogTitle class="flex items-center gap-2 text-lg font-extrabold">
+                        <ChartBarStacked class="h-5 w-5 text-emerald-500" />
+                        Training Compliance per Region
+                        <LoaderCircle v-if="loading" class="h-4 w-4 animate-spin text-blue-500" />
+                    </DialogTitle>
+                    <DialogDescription class="text-sm text-muted-foreground">
+                        With Training vs No Training employees · Based on current filter selection
+                    </DialogDescription>
+                </DialogHeader>
+
+                <!-- Totals -->
+                <div class="grid shrink-0 grid-cols-3 gap-3">
+                    <div class="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 dark:border-emerald-800/50 dark:bg-emerald-950/30">
+                        <p class="text-[11px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">With Training</p>
+                        <p class="text-xl font-extrabold tabular-nums text-emerald-600 dark:text-emerald-400">
+                            {{ regionTotals.trained.toLocaleString() }}
+                        </p>
+                    </div>
+                    <div class="rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 dark:border-sky-800/50 dark:bg-sky-950/30">
+                        <p class="text-[11px] font-bold uppercase tracking-wide text-sky-700 dark:text-sky-300">No Training</p>
+                        <p class="text-xl font-extrabold tabular-nums text-sky-600 dark:text-sky-400">
+                            {{ regionTotals.notTrained.toLocaleString() }}
+                        </p>
+                    </div>
+                    <div class="rounded-xl border bg-muted/40 px-3 py-2">
+                        <p class="text-[11px] font-bold uppercase tracking-wide text-muted-foreground">Employees</p>
+                        <p class="text-xl font-extrabold tabular-nums text-[#172033] dark:text-slate-50">
+                            {{ regionTotals.total.toLocaleString() }}
+                        </p>
+                    </div>
+                </div>
+
+                <div class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+                    <VueApexCharts
+                        v-if="regionTotals.total > 0"
+                        type="bar"
+                        width="100%"
+                        :height="regionChartHeight"
+                        :options="regionChartOptions"
+                        :series="regionSeries"
+                    />
+                    <EmptyState v-else compact title="No employees found." description="Try adjusting the filters on the Dashboard." />
+                </div>
+
+                <p class="shrink-0 border-t pt-3 text-xs text-muted-foreground">
+                    Hover a bar to see the region's total and training rate. The number at the end of each bar is the region's total employees.
+                </p>
             </DialogContent>
         </Dialog>
     </div>

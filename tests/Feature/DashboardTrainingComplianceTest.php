@@ -211,10 +211,17 @@ test('training compliance endpoint zeroes out other regions when a single region
     $response->assertOk();
     expect($response->json('total'))->toBe(1);
     expect($response->json('trained'))->toBe(1);
+    // The "By Region" modal uses the echoed region to show only the filtered region.
+    expect($response->json('region'))->toBe('NCR');
 
     $regions = $response->json('regions');
     $trained = $response->json('regions_trained');
+    $notTrained = $response->json('regions_not_trained');
+    $ncrIndex = array_search('NCR', $regions);
     $r5Index = array_search('R5', $regions);
+
+    expect($trained[$ncrIndex])->toBe(1);
+    expect($notTrained[$ncrIndex])->toBe(0);
 
     // May data ang R5, pero dapat 0 dahil naka-filter tayo sa NCR lang.
     expect($trained[$r5Index])->toBe(0);
