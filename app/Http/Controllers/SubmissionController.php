@@ -54,10 +54,136 @@ class SubmissionController extends Controller
                 'approved' => Submission::where('status', 'Approved')->count(),
                 'rejected' => Submission::where('status', 'Rejected')->count(),
             ]),
+            // Deferred in its own group so the heavier breakdowns don't hold back the totals above.
+            'dashboard' => Inertia::defer(fn () => $this->dashboard($request), 'dashboard'),
             // "Approve all" here spans every program, so it's superadmin only.
             'canApproveAll' => $request->user()->isSuperAdmin(),
             'approvablePendingCount' => $this->applyListFilters(Submission::where('status', 'Pending'), $request)->count(),
         ]);
+    }
+
+    /**
+     * The Submissions page's overview panel. It follows the program,
+     * requirement, region and search filters but never the status filter, so
+     * the status split stays whole while the list shows one status.
+     *
+     * - approval_rate: Approved ÷ every submission in scope, as a percentage
+     *   with one decimal; 0.0 when there are none.
+     * - late: submitted after the end of their requirement's due date (the
+     *   cards' "Late" badge), in any status. Documents without a requirement
+     *   have no due date, so they are never late.
+     * - oldest_pending_days: whole days the oldest Pending submission has
+     *   waited since it was submitted (not days past its due date); null when
+     *   nothing is pending.
+     * - regions: the participant's REGION; submissions of employees without
+     *   one are left out.
+     *
+     * @return array{
+     *     totals: array{total: int, pending: int, approved: int, rejected: int, approval_rate: float},
+     *     attention: array{pending: int, late: int, oldest_pending_days: int|null, oldest_pending_submitted_at: string|null},
+     *     programs: list<array{program_code: string, title: string, pending: int}>,
+     *     regions: list<array{name: string, pending: int, total: int}>,
+     *     recently_reviewed: list<array{id: int, participant_name: string, requirement_title: string, status: string, reviewer_name: string|null, reviewed_at: string|null}>
+     * }
+     */
+    private function dashboard(Request $request): array
+    {
+        $scoped = fn (): Builder => $this->applyListFilters(Submission::query(), $request);
+
+        $totals = $scoped()->toBase()
+            ->selectRaw('COUNT(*) as total')
+            ->selectRaw('SUM(CASE WHEN submissions.status = ? THEN 1 ELSE 0 END) as pending', ['Pending'])
+            ->selectRaw('SUM(CASE WHEN submissions.status = ? THEN 1 ELSE 0 END) as approved', ['Approved'])
+            ->selectRaw('SUM(CASE WHEN submissions.status = ? THEN 1 ELSE 0 END) as rejected', ['Rejected'])
+            ->selectRaw('MIN(CASE WHEN submissions.status = ? THEN submissions.submitted_at END) as oldest_pending_at', ['Pending'])
+            ->first();
+
+        $total = (int) $totals->total;
+        $pending = (int) $totals->pending;
+        $approved = (int) $totals->approved;
+        $oldestPendingAt = $totals->oldest_pending_at ? Carbon::parse($totals->oldest_pending_at) : null;
+
+        $late = $scoped()
+            ->whereHas('requirement', fn (Builder $requirement) => $requirement
+                ->whereRaw('DATE(requirements.due_date) < DATE(submissions.submitted_at)'))
+            ->count();
+
+        $pendingByProgram = $scoped()->toBase()
+            ->where('submissions.status', 'Pending')
+            ->select('submissions.program_code')
+            ->selectRaw('COUNT(*) as pending')
+            ->groupBy('submissions.program_code')
+            ->orderByDesc('pending')
+            ->orderBy('submissions.program_code')
+            ->limit(5)
+            ->get();
+
+        $programTitles = Program::whereIn('program_code', $pendingByProgram->pluck('program_code'))->pluck('title', 'program_code');
+
+        // One region per EMPCODE: the column isn't unique, and a duplicate row must not count a submission twice.
+        $employeeRegions = Employee::query()->toBase()
+            ->select('EMPCODE')
+            ->selectRaw('MIN(REGION) as region')
+            ->whereNotNull('REGION')
+            ->where('REGION', '<>', '')
+            ->groupBy('EMPCODE');
+
+        $regions = $scoped()->toBase()
+            ->join('participants as dashboard_participants', 'dashboard_participants.id', '=', 'submissions.participant_id')
+            ->joinSub($employeeRegions, 'dashboard_regions', 'dashboard_regions.EMPCODE', '=', 'dashboard_participants.empcode')
+            ->select('dashboard_regions.region')
+            ->selectRaw('COUNT(*) as total')
+            ->selectRaw('SUM(CASE WHEN submissions.status = ? THEN 1 ELSE 0 END) as pending', ['Pending'])
+            ->groupBy('dashboard_regions.region')
+            ->orderByDesc('pending')
+            ->orderByDesc('total')
+            ->orderBy('dashboard_regions.region')
+            ->get();
+
+        $recentlyReviewed = $scoped()
+            ->with(['participant.employee', 'requirement'])
+            ->whereIn('status', ['Approved', 'Rejected'])
+            ->whereNotNull('reviewed_at')
+            ->orderByDesc('reviewed_at')
+            ->orderByDesc('id')
+            ->limit(5)
+            ->get();
+
+        return [
+            'totals' => [
+                'total' => $total,
+                'pending' => $pending,
+                'approved' => $approved,
+                'rejected' => (int) $totals->rejected,
+                'approval_rate' => $total > 0 ? round($approved / $total * 100, 1) : 0.0,
+            ],
+            'attention' => [
+                'pending' => $pending,
+                'late' => $late,
+                'oldest_pending_days' => $oldestPendingAt
+                    ? max(0, (int) $oldestPendingAt->copy()->startOfDay()->diffInDays(now()->startOfDay()))
+                    : null,
+                'oldest_pending_submitted_at' => $oldestPendingAt?->toIso8601String(),
+            ],
+            'programs' => $pendingByProgram->map(fn (object $row) => [
+                'program_code' => $row->program_code,
+                'title' => $programTitles[$row->program_code] ?? $row->program_code,
+                'pending' => (int) $row->pending,
+            ])->values()->all(),
+            'regions' => $regions->map(fn (object $row) => [
+                'name' => $row->region,
+                'pending' => (int) $row->pending,
+                'total' => (int) $row->total,
+            ])->values()->all(),
+            'recently_reviewed' => $recentlyReviewed->map(fn (Submission $submission) => [
+                'id' => $submission->id,
+                'participant_name' => $submission->participant?->employee?->name ?? $submission->participant?->empcode ?? '—',
+                'requirement_title' => $submission->displayTitle(),
+                'status' => $submission->status,
+                'reviewer_name' => $submission->reviewed_by,
+                'reviewed_at' => $submission->reviewed_at?->toIso8601String(),
+            ])->values()->all(),
+        ];
     }
 
     public function store(Request $request)

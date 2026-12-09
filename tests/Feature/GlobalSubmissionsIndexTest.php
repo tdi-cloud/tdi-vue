@@ -7,6 +7,7 @@ use App\Models\Program;
 use App\Models\Requirement;
 use App\Models\Submission;
 use App\Models\User;
+use Inertia\Testing\AssertableInertia as Assert;
 
 function globalSubIndexAdmin(string $empcode): User
 {
@@ -89,6 +90,39 @@ function globalSubIndexSubmission(Program $program, Batch $batch, Requirement $r
         'status' => $status,
         'file_path' => 'submissions/test.pdf',
         'submitted_at' => now(),
+    ]);
+}
+
+/**
+ * Loads the page with the given filters and returns its deferred `dashboard` prop.
+ *
+ * @param  array<string, string>  $query
+ * @return array<string, mixed>
+ */
+function globalSubIndexDashboard(User $admin, array $query = []): array
+{
+    $dashboard = null;
+
+    test()->actingAs($admin)->get(route('submissions.index', $query))
+        ->assertOk()
+        ->assertInertia(function (Assert $page) use (&$dashboard) {
+            $page->missing('dashboard')
+                ->loadDeferredProps('dashboard', function (Assert $reload) use (&$dashboard) {
+                    $dashboard = $reload->toArray()['props']['dashboard'];
+                });
+        });
+
+    return $dashboard;
+}
+
+function globalSubIndexRequirement(Batch $batch, string $title, string $dueDate): Requirement
+{
+    return Requirement::create([
+        'batch_id' => $batch->id,
+        'title' => $title,
+        'name' => Requirement::nameFor($title),
+        'due_date' => $dueDate,
+        'is_required' => true,
     ]);
 }
 
@@ -297,4 +331,182 @@ test('the requirement filter keeps submissions of a deleted requirement under it
 
     $other = $this->actingAs($admin)->get(route('submissions.index', ['requirement' => '__other__']));
     expect(collect($other->inertiaProps('submissions')['data'])->pluck('id')->all())->toBe([$otherDocument->id]);
+});
+
+test('the dashboard counts every status, the approval rate, late submissions and the oldest pending wait', function () {
+    $admin = globalSubIndexAdmin('EMP-GSI-DB-ADM1');
+    [$program, $batch, $treap] = globalSubIndexSetup('Global Submissions Dashboard Totals');
+    $overdueReap = globalSubIndexRequirement($batch, 'REAP', now()->subDays(10)->toDateString());
+    $dueTodayTdor = globalSubIndexRequirement($batch, 'TDOR', now()->toDateString());
+
+    $oldestPending = globalSubIndexSubmission($program, $batch, $treap, globalSubIndexEmployee('EMP-GSI-DB-01', 'Santos')->EMPCODE, 'Pending');
+    $oldestPending->update(['submitted_at' => now()->subDays(12)]);
+    globalSubIndexSubmission($program, $batch, $overdueReap, globalSubIndexEmployee('EMP-GSI-DB-02', 'Reyes')->EMPCODE, 'Pending');
+    globalSubIndexSubmission($program, $batch, $treap, globalSubIndexEmployee('EMP-GSI-DB-03', 'Cruz')->EMPCODE, 'Approved');
+    globalSubIndexSubmission($program, $batch, $overdueReap, globalSubIndexEmployee('EMP-GSI-DB-04', 'Garcia')->EMPCODE, 'Approved');
+    globalSubIndexSubmission($program, $batch, $treap, globalSubIndexEmployee('EMP-GSI-DB-05', 'Torres')->EMPCODE, 'Rejected');
+    // Handed in on its due date: on time, not late.
+    globalSubIndexSubmission($program, $batch, $dueTodayTdor, globalSubIndexEmployee('EMP-GSI-DB-06', 'Ramos')->EMPCODE, 'Approved')
+        ->update(['submitted_at' => now()->startOfDay()->addMinute()]);
+
+    $dashboard = globalSubIndexDashboard($admin);
+
+    // JSON drops the ".0" of a whole percentage, so the totals are compared loosely.
+    expect($dashboard['totals'])->toEqual([
+        'total' => 6,
+        'pending' => 2,
+        'approved' => 3,
+        'rejected' => 1,
+        'approval_rate' => 50.0,
+    ])
+        ->and($dashboard['attention']['pending'])->toBe(2)
+        ->and($dashboard['attention']['late'])->toBe(2)
+        ->and($dashboard['attention']['oldest_pending_days'])->toBe(12)
+        ->and($dashboard['attention']['oldest_pending_submitted_at'])->not->toBeNull();
+});
+
+test('the dashboard ranks the five programs with the most pending submissions', function () {
+    $admin = globalSubIndexAdmin('EMP-GSI-DB-ADM2');
+    $pendingPerProgram = ['A' => 1, 'B' => 3, 'C' => 2, 'D' => 1, 'E' => 1, 'F' => 1];
+    $programs = [];
+    $employeeNumber = 0;
+
+    foreach ($pendingPerProgram as $letter => $pending) {
+        [$program, $batch, $requirement] = globalSubIndexSetup("Dashboard Program {$letter}");
+        $programs[$letter] = $program;
+
+        for ($i = 0; $i < $pending; $i++) {
+            globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBP-'.++$employeeNumber, 'Lopez')->EMPCODE, 'Pending');
+        }
+
+        // Reviewed submissions never count toward the pending ranking.
+        if ($letter === 'C') {
+            globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBP-'.++$employeeNumber, 'Lopez')->EMPCODE, 'Approved');
+        }
+    }
+
+    $dashboard = globalSubIndexDashboard($admin);
+
+    expect($dashboard['programs'])->toBe([
+        ['program_code' => $programs['B']->program_code, 'title' => 'Dashboard Program B', 'pending' => 3],
+        ['program_code' => $programs['C']->program_code, 'title' => 'Dashboard Program C', 'pending' => 2],
+        ['program_code' => $programs['A']->program_code, 'title' => 'Dashboard Program A', 'pending' => 1],
+        ['program_code' => $programs['D']->program_code, 'title' => 'Dashboard Program D', 'pending' => 1],
+        ['program_code' => $programs['E']->program_code, 'title' => 'Dashboard Program E', 'pending' => 1],
+    ]);
+});
+
+test('the dashboard counts pending and total submissions per region, once per submission', function () {
+    $admin = globalSubIndexAdmin('EMP-GSI-DB-ADM3');
+    [$program, $batch, $requirement] = globalSubIndexSetup('Global Submissions Dashboard Regions');
+
+    $ncr = globalSubIndexEmployee('EMP-GSI-DBR-01', 'Mendoza', 'NCR');
+    // A duplicate HR row for the same EMPCODE must not count the submission twice.
+    globalSubIndexEmployee('EMP-GSI-DBR-01', 'Mendoza', 'NCR');
+
+    globalSubIndexSubmission($program, $batch, $requirement, $ncr->EMPCODE, 'Pending');
+    globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBR-02', 'Aquino', 'NCR')->EMPCODE, 'Pending');
+    globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBR-03', 'Navarro', 'NCR')->EMPCODE, 'Approved');
+    globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBR-04', 'Pascual', 'Region VII')->EMPCODE, 'Approved');
+    globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBR-05', 'Dela Cruz', 'Region VII')->EMPCODE, 'Rejected');
+    globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBR-06', 'Ramos', 'CAR')->EMPCODE, 'Pending');
+    // No region on file: counted in the totals but in no region row.
+    globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBR-07', 'Lim', '')->EMPCODE, 'Pending');
+
+    $dashboard = globalSubIndexDashboard($admin);
+
+    expect($dashboard['regions'])->toBe([
+        ['name' => 'NCR', 'pending' => 2, 'total' => 3],
+        ['name' => 'CAR', 'pending' => 1, 'total' => 1],
+        ['name' => 'Region VII', 'pending' => 0, 'total' => 2],
+    ])
+        ->and($dashboard['totals']['total'])->toBe(7);
+});
+
+test('the dashboard lists the five most recently reviewed submissions', function () {
+    $admin = globalSubIndexAdmin('EMP-GSI-DB-ADM4');
+    [$program, $batch, $requirement] = globalSubIndexSetup('Global Submissions Dashboard Reviewed');
+
+    $reviewed = collect(range(1, 6))->map(function (int $hoursAgo) use ($program, $batch, $requirement) {
+        $submission = globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee("EMP-GSI-DBV-{$hoursAgo}", "Reviewed{$hoursAgo}")->EMPCODE, $hoursAgo === 2 ? 'Rejected' : 'Approved');
+        $submission->update(['reviewed_at' => now()->subHours($hoursAgo), 'reviewed_by' => "Reviewer {$hoursAgo}"]);
+
+        return $submission;
+    });
+
+    // Saved as Pending with a review date (the encode form allows it): not a review.
+    globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBV-P', 'Waiting')->EMPCODE, 'Pending')
+        ->update(['reviewed_at' => now(), 'reviewed_by' => 'Encoder']);
+
+    $recent = globalSubIndexDashboard($admin)['recently_reviewed'];
+
+    expect(collect($recent)->pluck('id')->all())->toBe($reviewed->take(5)->pluck('id')->all())
+        ->and($recent[1])->toMatchArray([
+            'participant_name' => 'Juan D. Reviewed2',
+            'requirement_title' => 'TREAP',
+            'status' => 'Rejected',
+            'reviewer_name' => 'Reviewer 2',
+        ])
+        ->and($recent[1]['reviewed_at'])->not->toBeNull();
+});
+
+test('the dashboard follows the program, requirement, region and search filters', function () {
+    $admin = globalSubIndexAdmin('EMP-GSI-DB-ADM5');
+    [$programA, $batchA, $treapA] = globalSubIndexSetup('Global Submissions Dashboard Filter A');
+    [$programB, $batchB, $treapB] = globalSubIndexSetup('Global Submissions Dashboard Filter B');
+    $reapB = globalSubIndexRequirement($batchB, 'REAP', now()->addWeeks(2)->toDateString());
+
+    globalSubIndexSubmission($programA, $batchA, $treapA, globalSubIndexEmployee('EMP-GSI-DBF-01', 'Santos', 'NCR')->EMPCODE, 'Pending');
+    globalSubIndexSubmission($programA, $batchA, $treapA, globalSubIndexEmployee('EMP-GSI-DBF-02', 'Reyes', 'Region VII')->EMPCODE, 'Approved');
+    globalSubIndexSubmission($programB, $batchB, $treapB, globalSubIndexEmployee('EMP-GSI-DBF-03', 'Cruz', 'NCR')->EMPCODE, 'Rejected');
+    globalSubIndexSubmission($programB, $batchB, $reapB, globalSubIndexEmployee('EMP-GSI-DBF-04', 'Fernandez', 'Region VII')->EMPCODE, 'Pending');
+
+    $byProgram = globalSubIndexDashboard($admin, ['program_code' => $programA->program_code]);
+    expect($byProgram['totals'])->toMatchArray(['total' => 2, 'pending' => 1, 'approved' => 1, 'rejected' => 0])
+        ->and(collect($byProgram['programs'])->pluck('program_code')->all())->toBe([$programA->program_code]);
+
+    $byRequirement = globalSubIndexDashboard($admin, ['requirement' => 'REAP']);
+    expect($byRequirement['totals'])->toMatchArray(['total' => 1, 'pending' => 1])
+        ->and(collect($byRequirement['programs'])->pluck('program_code')->all())->toBe([$programB->program_code]);
+
+    $byRegion = globalSubIndexDashboard($admin, ['region' => 'NCR']);
+    expect($byRegion['totals'])->toMatchArray(['total' => 2, 'pending' => 1, 'rejected' => 1])
+        ->and($byRegion['regions'])->toBe([['name' => 'NCR', 'pending' => 1, 'total' => 2]]);
+
+    $bySearch = globalSubIndexDashboard($admin, ['search' => 'Fernandez']);
+    expect($bySearch['totals'])->toMatchArray(['total' => 1, 'pending' => 1, 'approved' => 0])
+        ->and($bySearch['regions'])->toBe([['name' => 'Region VII', 'pending' => 1, 'total' => 1]]);
+});
+
+test('the status filter narrows the list but never the dashboard', function () {
+    $admin = globalSubIndexAdmin('EMP-GSI-DB-ADM6');
+    [$program, $batch, $requirement] = globalSubIndexSetup('Global Submissions Dashboard Status');
+
+    globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBS-01', 'Santos')->EMPCODE, 'Pending');
+    globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBS-02', 'Reyes')->EMPCODE, 'Approved');
+    globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBS-03', 'Cruz')->EMPCODE, 'Approved');
+    globalSubIndexSubmission($program, $batch, $requirement, globalSubIndexEmployee('EMP-GSI-DBS-04', 'Torres')->EMPCODE, 'Rejected')
+        ->update(['reviewed_at' => now(), 'reviewed_by' => 'Reviewer']);
+
+    $list = $this->actingAs($admin)->get(route('submissions.index', ['status' => 'Pending']));
+    expect(collect($list->inertiaProps('submissions')['data'])->pluck('status')->all())->toBe(['Pending']);
+
+    $dashboard = globalSubIndexDashboard($admin, ['status' => 'Pending']);
+
+    expect($dashboard['totals'])->toEqual(['total' => 4, 'pending' => 1, 'approved' => 2, 'rejected' => 1, 'approval_rate' => 50.0])
+        ->and($dashboard['regions'])->toBe([['name' => 'NCR', 'pending' => 1, 'total' => 4]])
+        ->and(collect($dashboard['recently_reviewed'])->pluck('status')->all())->toBe(['Rejected']);
+});
+
+test('the dashboard is empty but well-formed when there are no submissions', function () {
+    $admin = globalSubIndexAdmin('EMP-GSI-DB-ADM7');
+
+    $dashboard = globalSubIndexDashboard($admin);
+
+    // JSON drops the ".0" of a whole percentage, so the totals are compared loosely.
+    expect($dashboard['totals'])->toEqual(['total' => 0, 'pending' => 0, 'approved' => 0, 'rejected' => 0, 'approval_rate' => 0.0])
+        ->and($dashboard['attention'])->toBe(['pending' => 0, 'late' => 0, 'oldest_pending_days' => null, 'oldest_pending_submitted_at' => null])
+        ->and($dashboard['programs'])->toBe([])
+        ->and($dashboard['regions'])->toBe([])
+        ->and($dashboard['recently_reviewed'])->toBe([]);
 });
