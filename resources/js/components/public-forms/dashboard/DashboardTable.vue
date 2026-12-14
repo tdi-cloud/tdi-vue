@@ -4,19 +4,34 @@ defineProps<{
     caption: string;
     columns: { key: string; label: string; numeric?: boolean }[];
     rows: Record<string, string | number | null>[];
+    /** For long lists: at most about 28rem tall, scrolling inside with the header in view. Prints in full. */
+    capHeight?: boolean;
 }>();
 </script>
 
 <template>
-    <div class="overflow-x-auto rounded-xl border bg-background">
+    <div
+        class="overflow-x-auto rounded-xl border bg-background"
+        :class="{
+            'max-h-[28rem] overflow-y-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring print:max-h-none print:overflow-visible':
+                capHeight,
+        }"
+        :tabindex="capHeight ? 0 : undefined"
+        :role="capHeight ? 'region' : undefined"
+        :aria-label="capHeight ? caption : undefined"
+    >
         <table class="w-full border-collapse text-left text-xs">
             <caption class="sr-only">
                 {{
                     caption
                 }}
             </caption>
-            <thead class="bg-muted/70 text-[11px] uppercase tracking-wide text-muted-foreground">
-                <tr>
+            <!-- The tint is on the row over an opaque head, so a sticky header hides the rows scrolling under it. -->
+            <thead
+                class="bg-background text-[11px] uppercase tracking-wide text-muted-foreground"
+                :class="{ 'sticky top-0 z-10 print:static': capHeight }"
+            >
+                <tr class="bg-muted/70">
                     <th
                         v-for="column in columns"
                         :key="column.key"

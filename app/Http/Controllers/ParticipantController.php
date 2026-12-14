@@ -7,11 +7,17 @@ use App\Models\Batch;
 use App\Models\Employee;
 use App\Models\Participant;
 use App\Models\PendingNotification;
+use App\Models\Program;
+use App\Models\Requirement;
+use App\Models\Submission;
 use App\Notifications\ParticipantAdded;
 use App\Notifications\ParticipantRemoved;
 use App\Support\FlashMessage;
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class ParticipantController extends Controller
 {
@@ -408,5 +414,144 @@ class ParticipantController extends Controller
         $swap->save();
 
         return back()->with('success', FlashMessage::make('Order updated', 'The new participant order is saved.'));
+    }
+
+    // GET /programs/{program}/participants/export
+    // The participants of every batch in one CSV: the same columns as a batch's own
+    // Export CSV, with one column per requirement found in any of the batches.
+    public function export(Program $program): StreamedResponse
+    {
+        $batches = $program->batches()
+            ->orderBy('sort_order')
+            ->orderBy('date_start')
+            ->orderBy('id')
+            ->with(['requirements' => fn ($query) => $query->orderBy('id')])
+            ->get();
+
+        $requirementColumns = $batches
+            ->flatMap(fn (Batch $batch) => $batch->requirements)
+            ->map(fn (Requirement $requirement) => $this->requirementLabel($requirement))
+            ->unique()
+            ->values()
+            ->all();
+
+        $generatedAt = now()->format('M j, Y g:i A');
+        $filename = Str::slug("{$program->program_code}-all-batches-participants-".now()->format('Ymd-His')).'.csv';
+
+        return response()->streamDownload(function () use ($program, $batches, $requirementColumns, $generatedAt) {
+            $out = fopen('php://output', 'w');
+
+            // BOM so Excel opens the Filipino and accented characters correctly
+            fwrite($out, "\xEF\xBB\xBF");
+
+            $this->writeCsvRow($out, [
+                'Program Code', 'Program Title', 'Batch', 'Status', 'Modality', 'Venue', 'Schedule', 'Total Hours',
+                '#', 'Employee Name', 'Employee Code', 'Position', 'Office', 'Attendance', 'Hours',
+                ...$requirementColumns,
+                'Generated',
+            ]);
+
+            foreach ($batches as $batch) {
+                $participants = $batch->participants()
+                    ->with([
+                        'employee',
+                        'submissions' => fn ($query) => $query->whereNotNull('requirement_id')->orderBy('id'),
+                    ])
+                    ->orderBy('sort_order')
+                    ->orderBy('id')
+                    ->get();
+
+                foreach ($participants->values() as $index => $participant) {
+                    $this->writeCsvRow($out, $this->exportRow($program, $batch, $participant, $index + 1, $requirementColumns, $generatedAt));
+                }
+            }
+
+            fclose($out);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+            'Cache-Control' => 'no-store, no-cache, must-revalidate',
+        ]);
+    }
+
+    /**
+     * One participant's row. A requirement the participant's batch does not
+     * have is marked "N/A", so it is not mistaken for a missing submission.
+     *
+     * @param  list<string>  $requirementColumns
+     * @return list<string|int|float|null>
+     */
+    private function exportRow(Program $program, Batch $batch, Participant $participant, int $number, array $requirementColumns, string $generatedAt): array
+    {
+        $employee = $participant->employee;
+        $requirementIds = $batch->requirements->mapWithKeys(fn (Requirement $requirement) => [$this->requirementLabel($requirement) => $requirement->id]);
+        $submissionStatuses = $participant->submissions->mapWithKeys(fn (Submission $submission) => [
+            $submission->requirement_id => $this->submissionStatusLabel($submission->status),
+        ]);
+
+        $cells = [
+            $batch->program_code,
+            $program->title,
+            $batch->batch,
+            $batch->status,
+            $batch->modality,
+            $batch->venue,
+            $this->exportDate($batch->date_start).' - '.$this->exportDate($batch->date_end),
+            $batch->hours,
+            $number,
+            $employee?->name ?? $participant->empcode,
+            $participant->empcode,
+            $employee?->getAttribute('POSITION'),
+            $employee?->getAttribute('OFFICE/DIVISION') ?? $employee?->getAttribute('OFFICE'),
+            $participant->attendance,
+            $participant->attendance === 'Complete' ? $participant->hours : null,
+        ];
+
+        foreach ($requirementColumns as $label) {
+            $requirementId = $requirementIds[$label] ?? null;
+
+            $cells[] = $requirementId === null ? 'N/A' : ($submissionStatuses[$requirementId] ?? 'No submission');
+        }
+
+        $cells[] = $generatedAt;
+
+        return $cells;
+    }
+
+    private function requirementLabel(Requirement $requirement): string
+    {
+        return $requirement->title ?? $requirement->name ?? "Req {$requirement->id}";
+    }
+
+    /**
+     * The status as the participants window shows it: a submission that has
+     * not been reviewed into Pending or Rejected counts as Approved.
+     */
+    private function submissionStatusLabel(?string $status): string
+    {
+        return match (Str::lower((string) $status)) {
+            'rejected' => 'Rejected',
+            'pending' => 'Pending',
+            default => 'Approved',
+        };
+    }
+
+    private function exportDate(?string $date): string
+    {
+        return $date ? Carbon::parse($date)->format('M j, Y') : '—';
+    }
+
+    /**
+     * Any value a spreadsheet would run as a formula is written with a leading ' to keep it plain text.
+     *
+     * @param  resource  $out
+     * @param  array<int, mixed>  $cells
+     */
+    private function writeCsvRow($out, array $cells): void
+    {
+        fputcsv($out, array_map(function (mixed $cell): string {
+            $text = (string) $cell;
+
+            return $text !== '' && in_array($text[0], ['=', '+', '-', '@', "\t", "\r"], true) ? "'".$text : $text;
+        }, $cells));
     }
 }

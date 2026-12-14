@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { DashboardCountRow, FormDashboardData } from '@/lib/publicForms';
 import { computed } from 'vue';
-import { formatPercent } from './charts';
+import { CATEGORICAL_COLOR_COUNT, formatPercent } from './charts';
 import DashboardBarList from './DashboardBarList.vue';
 import DashboardCard from './DashboardCard.vue';
 import DashboardDonutChart from './DashboardDonutChart.vue';
@@ -27,8 +27,11 @@ const regionNote = computed(() => {
 
 const officeNote = computed(() => {
     const top = props.profile.offices[0];
-    return top && top.label !== 'Not stated' && top.label !== 'Others' ? `${top.label} sent the most (${formatPercent(top.percent)}).` : undefined;
+    return top && top.label !== 'Not stated' ? `${top.label} sent the most (${formatPercent(top.percent)}).` : undefined;
 });
+
+/** A donut while every status can have a color of its own; with more, bars keep each one apart. */
+const plantillaAsDonut = computed(() => props.profile.plantilla_status.length <= CATEGORICAL_COLOR_COUNT);
 </script>
 
 <template>
@@ -42,12 +45,12 @@ const officeNote = computed(() => {
             </template>
         </DashboardCard>
 
-        <DashboardCard title="By office or division" :subtitle="officeNote ?? 'The 10 offices with the most responses.'" print-chart>
+        <DashboardCard title="By office or division" :subtitle="officeNote ?? 'No response has an office or division.'" print-chart>
             <template #chart>
-                <DashboardBarList :rows="profile.offices" percent-of="of all responses" label="Responses by office or division" />
+                <DashboardBarList :rows="profile.offices" percent-of="of all responses" label="Responses by office or division" cap-height />
             </template>
             <template #table>
-                <DashboardTable caption="Responses by office or division" :columns="COLUMNS" :rows="tableRows(profile.offices)" />
+                <DashboardTable caption="Responses by office or division" :columns="COLUMNS" :rows="tableRows(profile.offices)" cap-height />
             </template>
         </DashboardCard>
 
@@ -69,9 +72,15 @@ const officeNote = computed(() => {
             </template>
         </DashboardCard>
 
-        <DashboardCard title="By plantilla status">
+        <DashboardCard title="By plantilla status" :print-chart="!plantillaAsDonut">
             <template #chart>
-                <DashboardDonutChart :rows="profile.plantilla_status" center-label="Respondents" label="Responses by plantilla status" />
+                <DashboardDonutChart
+                    v-if="plantillaAsDonut"
+                    :rows="profile.plantilla_status"
+                    center-label="Respondents"
+                    label="Responses by plantilla status"
+                />
+                <DashboardBarList v-else :rows="profile.plantilla_status" percent-of="of all responses" label="Responses by plantilla status" />
             </template>
             <template #table>
                 <DashboardTable caption="Responses by plantilla status" :columns="COLUMNS" :rows="tableRows(profile.plantilla_status)" />

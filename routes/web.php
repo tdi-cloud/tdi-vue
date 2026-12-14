@@ -118,6 +118,9 @@ Route::middleware(['auth', 'verified', 'admin'])->group(function () {
     Route::post('/participants/{participant}/apply-to-all', [ParticipantController::class, 'applyToAll'])->name('participants.applyToAll');
     Route::post('/participants/{participant}/reorder', [ParticipantController::class, 'reorder'])
         ->name('participants.reorder');
+    // The participants of every batch of a program in one CSV
+    Route::get('/programs/{program}/participants/export', [ParticipantController::class, 'export'])
+        ->name('programs.participants.export');
 
     // DASHBOARD
     Route::get('/dashboard/training-compliance', [DashboardController::class, 'trainingCompliance'])

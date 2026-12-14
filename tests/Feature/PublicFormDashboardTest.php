@@ -308,19 +308,52 @@ test('the overview, the timeline and the respondent profile count every response
         ->and(pfDashboardCounts($summary['profile']['salary_grade']))->toBe(['SG 1–9' => 1, 'SG 10–17' => 0, 'SG 18–23' => 1, 'SG 24+' => 1, 'Not stated' => 1]);
 });
 
-test('offices past the top 10 are added up as "Others"', function () {
+test('every office comes back, most responses first, with none added up as "Others"', function () {
     $form = pfDashboardForm();
 
     foreach (range(1, 12) as $number) {
         pfDashboardRespond($form, ['format' => 'online'], ['office_division' => sprintf('Office %02d', $number)]);
     }
-    pfDashboardRespond($form, ['format' => 'online'], ['office_division' => 'Office 01']);
+    pfDashboardRespond($form, ['format' => 'online'], ['office_division' => 'Office 07']);
+    pfDashboardRespond($form, ['format' => 'online'], ['office_division' => 'Office 07']);
+    pfDashboardRespond($form, ['format' => 'online'], ['office_division' => 'Office 12']);
+    $employee = PublicFormResponse::factory()->raw()['employee'];
+    pfDashboardRespond($form, ['format' => 'online'], ['office_division' => '', 'employee' => array_merge($employee, ['office_division' => null])]);
 
     $offices = pfDashboardSummary($form)['profile']['offices'];
 
-    expect($offices)->toHaveCount(11)
-        ->and($offices[0])->toBe(['label' => 'Office 01', 'count' => 2, 'percent' => 15.4])
-        ->and($offices[10])->toMatchArray(['label' => 'Others', 'count' => 2]);
+    // Ties keep A to Z, and "Not stated" stays last.
+    expect(array_column($offices, 'label'))->toBe([
+        'Office 07', 'Office 12', 'Office 01', 'Office 02', 'Office 03', 'Office 04', 'Office 05',
+        'Office 06', 'Office 08', 'Office 09', 'Office 10', 'Office 11', 'Not stated',
+    ])
+        ->and($offices[0])->toBe(['label' => 'Office 07', 'count' => 3, 'percent' => 18.8])
+        ->and($offices[1])->toBe(['label' => 'Office 12', 'count' => 2, 'percent' => 12.5])
+        ->and(array_sum(array_column($offices, 'count')))->toBe(16);
+});
+
+test('every plantilla status comes back A to Z, with none added up as "Others"', function () {
+    $form = pfDashboardForm();
+    $employee = PublicFormResponse::factory()->raw()['employee'];
+    $statuses = ['Temporary', 'Permanent', 'Casual', 'Job Order', 'Coterminous', 'Contract of Service', 'Substitute', 'Permanent', null];
+
+    foreach ($statuses as $status) {
+        pfDashboardRespond($form, ['format' => 'online'], ['employee' => array_merge($employee, ['plantilla_status' => $status])]);
+    }
+
+    $plantillaStatus = pfDashboardSummary($form)['profile']['plantilla_status'];
+
+    expect(pfDashboardCounts($plantillaStatus))->toBe([
+        'Casual' => 1,
+        'Contract of Service' => 1,
+        'Coterminous' => 1,
+        'Job Order' => 1,
+        'Permanent' => 2,
+        'Substitute' => 1,
+        'Temporary' => 1,
+        'Not stated' => 1,
+    ])
+        ->and($plantillaStatus[4])->toBe(['label' => 'Permanent', 'count' => 2, 'percent' => 22.2]);
 });
 
 test('the region, office and date filters change every number', function () {

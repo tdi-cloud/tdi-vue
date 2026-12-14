@@ -17,6 +17,9 @@ const CATEGORICAL = {
     dark: ['#3b82f6', '#b8860b', '#0f9b8e', '#ea580c', '#8b5cf6', '#e0457f'],
 };
 
+/** How many groups a chart can color apart; past this, seriesColors() turns the rest gray. */
+export const CATEGORICAL_COLOR_COUNT = CATEGORICAL.light.length;
+
 /** "Other", "Others" and "Not stated": a neutral gray, never a series color. */
 const NEUTRAL = { light: '#94a3b8', dark: '#64748b' };
 

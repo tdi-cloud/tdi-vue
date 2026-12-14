@@ -16,6 +16,11 @@ const props = withDefaults(
         /** Shown in the tooltip after the percentage, e.g. "of all responses". */
         percentOf?: string;
         label: string;
+        /**
+         * For long lists: at most about 28rem tall, scrolling inside the card. Prints in full.
+         * The 2px padding (undone by the margin) keeps the rows' focus rings inside the scroll box.
+         */
+        capHeight?: boolean;
     }>(),
     { measure: 'count', percentOf: 'of those who answered' },
 );
@@ -39,7 +44,11 @@ onMounted(() => requestAnimationFrame(() => (grown.value = true)));
 
 <template>
     <TooltipProvider :delay-duration="150">
-        <ul class="flex flex-col gap-2" :aria-label="label">
+        <ul
+            class="flex flex-col gap-2"
+            :class="{ '-m-0.5 max-h-[28rem] overflow-y-auto p-0.5 pr-1.5 print:m-0 print:max-h-none print:overflow-visible print:p-0': capHeight }"
+            :aria-label="label"
+        >
             <li v-for="row in rows" :key="row.label">
                 <Tooltip>
                     <TooltipTrigger as-child>

@@ -27,6 +27,7 @@ import {
     ClipboardCheck,
     ClipboardList,
     Clock,
+    Download,
     Eye,
     FileBadge2,
     Layers,
@@ -74,6 +75,9 @@ const props = defineProps<{
     program: any;
     batches: any[];
 }>();
+
+// Participants across every batch, for the "Export All Participants" download
+const totalParticipants = computed(() => props.batches.reduce((sum, batch) => sum + (batch.participants?.length ?? 0), 0));
 
 // ─── Batch modal ─────────────────────────────────────────────────────────────
 
@@ -288,9 +292,26 @@ const formatTime = (t: string) => {
                 <h2 class="flex items-center gap-1.5 text-sm font-extrabold"><Layers class="h-4 w-4 text-blue-600" /> Batches</h2>
                 <p class="text-xs font-semibold text-slate-400">{{ batches.length }} batch(es) under {{ program?.program_code }}</p>
             </div>
-            <Button size="sm" @click="openCreate" class="rounded-lg bg-blue-600 font-extrabold hover:bg-blue-500 dark:text-white">
-                <Plus class="h-4 w-4" /> Add Batch
-            </Button>
+            <div class="flex items-center gap-2">
+                <!-- A plain link, not an Inertia <Link>: the server answers with a file download -->
+                <Button
+                    v-if="totalParticipants"
+                    as-child
+                    size="sm"
+                    variant="outline"
+                    class="rounded-lg border-emerald-200 font-extrabold text-emerald-700 hover:bg-emerald-50 dark:border-emerald-700 dark:text-emerald-300 dark:hover:bg-emerald-950/30"
+                >
+                    <a
+                        :href="route('programs.participants.export', program.id)"
+                        :title="`Download all ${totalParticipants} participant(s) from every batch in one CSV`"
+                    >
+                        <Download class="h-4 w-4" /> Export All Participants
+                    </a>
+                </Button>
+                <Button size="sm" @click="openCreate" class="rounded-lg bg-blue-600 font-extrabold hover:bg-blue-500 dark:text-white">
+                    <Plus class="h-4 w-4" /> Add Batch
+                </Button>
+            </div>
         </div>
 
         <!-- Participant finder -->

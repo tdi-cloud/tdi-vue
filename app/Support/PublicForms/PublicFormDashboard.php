@@ -54,11 +54,6 @@ class PublicFormDashboard
 
     private const NOT_STATED = 'Not stated';
 
-    private const TOP_OFFICES = 10;
-
-    /** A donut stays readable up to this many slices; smaller ones fold into "Others". */
-    private const DONUT_SLICES = 6;
-
     private const LATEST_TEXT_ANSWERS = 10;
 
     private const TOP_OTHER_ANSWERS = 10;
@@ -197,9 +192,9 @@ class PublicFormDashboard
             'timeline' => $this->timeline($perDay, $firstAt, $latestAt, $filters),
             'profile' => [
                 'regions' => $this->countRows($this->sortByCount($profile['regions']), $total),
-                'offices' => $this->countRows($this->foldTail($this->sortByCount($profile['offices']), self::TOP_OFFICES), $total),
+                'offices' => $this->countRows($this->sortByCount($profile['offices']), $total),
                 'sex' => $this->countRows($this->sexOrder($profile['sex']), $total),
-                'plantilla_status' => $this->countRows($this->foldTail($this->alphabetical($profile['plantilla_status']), self::DONUT_SLICES - 1), $total),
+                'plantilla_status' => $this->countRows($this->alphabetical($profile['plantilla_status']), $total),
                 'salary_grade' => $this->countRows($profile['salary_grade'], $total),
             ],
             'sections' => $this->sections($definition, array_values(array_filter($summaries, fn (array $summary) => ! $summary['removed']))),
@@ -818,23 +813,6 @@ class PublicFormDashboard
         uksort($counts, fn ($a, $b) => [(string) $a === self::NOT_STATED, Str::lower((string) $a)] <=> [(string) $b === self::NOT_STATED, Str::lower((string) $b)]);
 
         return $counts;
-    }
-
-    /**
-     * The first $keep entries, with the rest added up as "Others".
-     *
-     * @param  array<string, int>  $counts
-     * @return array<string, int>
-     */
-    private function foldTail(array $counts, int $keep): array
-    {
-        if (count($counts) <= $keep + 1) {
-            return $counts;
-        }
-
-        $kept = array_slice($counts, 0, $keep, true);
-
-        return $kept + ['Others' => array_sum(array_slice($counts, $keep, null, true))];
     }
 
     /**
