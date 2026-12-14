@@ -236,6 +236,7 @@ Route::middleware(['auth', 'verified', 'admin'])->group(function () {
     // REGISTRATION FORM (admin) — the controllers limit changes to the form's owner, its editors or a superadmin
     // (setting a form up: the program's creator or a superadmin)
     Route::get('/batches/{batch}/registration', [RegistrationFormController::class, 'edit'])->name('batches.registration.edit');
+    Route::get('/batches/{batch}/registration/export', [RegistrationFormController::class, 'export'])->name('batches.registration.export');
     Route::post('/batches/{batch}/registration-form', [RegistrationFormController::class, 'store'])->name('batches.registration-form.store');
     Route::put('/registration-forms/{registrationForm}', [RegistrationFormController::class, 'update'])->name('registration-forms.update');
     Route::post('/registration-forms/{registrationForm}/background', [RegistrationFormController::class, 'uploadBackground'])->name('registration-forms.background.upload');

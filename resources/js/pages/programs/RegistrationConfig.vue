@@ -674,6 +674,7 @@ function backToProgram() {
                 <RegistrationReviewPanel
                     v-if="activeTab === 'registrations'"
                     :form-id="form.id"
+                    :batch-id="batch.id"
                     :registrations="registrations"
                     :can-manage="canManage"
                     :field-options="fieldOptions"

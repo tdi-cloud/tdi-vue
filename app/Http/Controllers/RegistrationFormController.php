@@ -12,14 +12,17 @@ use App\Models\SiteImage;
 use App\Models\User;
 use App\Support\EmployeeFieldOptions;
 use App\Support\FlashMessage;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Inertia\Inertia;
 use Inertia\Response;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
  * Admin side of a batch's public registration form: settings, look and the
@@ -86,10 +89,8 @@ class RegistrationFormController extends Controller
      */
     private function registrationRows(RegistrationForm $form): array
     {
-        $registrations = $form->registrations()
+        $registrations = $this->orderedRegistrations($form)
             ->with(['user:id,email,must_change_password', 'provisionalEmployee:id,program_registration_id,status'])
-            ->orderByRaw("CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END")
-            ->orderBy('created_at')
             ->get();
 
         $lowerEmpcodes = $registrations->map(fn (ProgramRegistration $r) => Str::lower($r->empcode))->unique()->values();
@@ -143,6 +144,121 @@ class RegistrationFormController extends Controller
                 'holding_status' => $registration->provisionalEmployee?->status,
             ]);
         })->values()->all();
+    }
+
+    /**
+     * The order of the review table: pending, then approved, then rejected,
+     * oldest first within each.
+     */
+    private function orderedRegistrations(RegistrationForm $form): HasMany
+    {
+        return $form->registrations()
+            ->orderByRaw("CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END")
+            ->orderBy('created_at')
+            ->orderBy('id');
+    }
+
+    // GET /batches/{batch}/registration/export
+    // Everyone who registered for the batch, in the same order as the review table.
+    public function export(Batch $batch): StreamedResponse
+    {
+        $form = $batch->registrationForm;
+        abort_if($form === null, 404);
+
+        $questionColumns = $this->exportQuestionColumns($form);
+        $reviewerNames = User::whereIn('empcode', $form->registrations()->whereNotNull('reviewed_by')->select('reviewed_by'))
+            ->pluck('name', 'empcode');
+
+        // "Batch 1" becomes "batch-1", not "batch-batch-1"
+        $batchName = Str::replaceMatches('/^batch\b\s*/i', '', (string) $batch->batch);
+        $filename = Str::slug("{$batch->program_code}-batch-{$batchName}-registrations-".now()->format('Ymd-His')).'.csv';
+
+        return response()->streamDownload(function () use ($form, $questionColumns, $reviewerNames) {
+            $out = fopen('php://output', 'w');
+
+            // BOM so Excel opens the Filipino and accented characters correctly
+            fwrite($out, "\xEF\xBB\xBF");
+
+            $this->writeCsvRow($out, array_merge([
+                'Status', 'Source', 'Submitted At', 'Reviewed By', 'Reviewed At',
+                'EMPCODE', 'Last Name', 'First Name', 'MI', 'Position', 'Salary Grade', 'Plantilla Status', 'Sex', 'Region', 'Office',
+                'Office/Division', 'Location', 'Section', 'Unit', 'Email', 'Contact Number', 'Remarks',
+            ], array_values($questionColumns)));
+
+            foreach ($this->orderedRegistrations($form)->cursor() as $registration) {
+                $this->writeCsvRow($out, $this->exportRow($registration, $questionColumns, $reviewerNames));
+            }
+
+            fclose($out);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+            'Cache-Control' => 'no-store, no-cache, must-revalidate',
+        ]);
+    }
+
+    /**
+     * One column per current question in display order, then one for each
+     * deleted question that still has answers, under the label it was saved with.
+     *
+     * @return array<int, string> question id => column header
+     */
+    private function exportQuestionColumns(RegistrationForm $form): array
+    {
+        $columns = $form->questions->pluck('label', 'id')->all();
+
+        foreach ($form->registrations()->select(['id', 'custom_answers'])->orderBy('id')->cursor() as $registration) {
+            foreach ($registration->custom_answers ?? [] as $answer) {
+                if (isset($answer['question_id'])) {
+                    $columns[$answer['question_id']] ??= ($answer['label'] ?? 'Question').' (removed)';
+                }
+            }
+        }
+
+        return $columns;
+    }
+
+    /**
+     * @param  array<int, string>  $questionColumns
+     * @param  Collection<string, string>  $reviewerNames
+     * @return list<string|null>
+     */
+    private function exportRow(ProgramRegistration $registration, array $questionColumns, Collection $reviewerNames): array
+    {
+        $answers = collect($registration->custom_answers ?? [])->pluck('value', 'question_id');
+
+        $cells = array_merge([
+            Str::ucfirst((string) $registration->status),
+            Str::ucfirst((string) $registration->source),
+            $registration->created_at?->format('Y-m-d H:i:s'),
+            $registration->reviewed_by ? ($reviewerNames[$registration->reviewed_by] ?? $registration->reviewed_by) : null,
+            $registration->reviewed_at?->format('Y-m-d H:i:s'),
+        ], array_values($registration->only([
+            'empcode', 'lastname', 'firstname', 'mi', 'position', 'sg', 'plantilla_status', 'sex', 'region', 'office',
+            'office_division', 'location', 'section', 'unit', 'email', 'contact_number', 'remarks',
+        ])));
+
+        foreach (array_keys($questionColumns) as $questionId) {
+            $value = $answers[$questionId] ?? null;
+            $cells[] = is_array($value) ? implode('; ', $value) : $value;
+        }
+
+        return $cells;
+    }
+
+    /**
+     * Registrants fill the form in publicly, so any value a spreadsheet would
+     * run as a formula is written with a leading ' to keep it plain text.
+     *
+     * @param  resource  $out
+     * @param  array<int, mixed>  $cells
+     */
+    private function writeCsvRow($out, array $cells): void
+    {
+        fputcsv($out, array_map(function (mixed $cell): string {
+            $text = (string) $cell;
+
+            return $text !== '' && in_array($text[0], ['=', '+', '-', '@', "\t", "\r"], true) ? "'".$text : $text;
+        }, $cells));
     }
 
     // POST /batches/{batch}/registration-form

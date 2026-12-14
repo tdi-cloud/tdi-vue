@@ -16,6 +16,7 @@ import {
     CheckCheck,
     ChevronDown,
     ChevronUp,
+    Download,
     KeyRound,
     LoaderCircle,
     Mail,
@@ -62,6 +63,7 @@ export interface RegistrationRow {
 
 const props = defineProps<{
     formId: number;
+    batchId: number;
     registrations: RegistrationRow[];
     canManage: boolean;
     fieldOptions: { region: string[]; office_division: Record<string, string[]>; sex: string[]; plantilla_status: string[] };
@@ -346,6 +348,12 @@ function submitEdit() {
                     <Search class="absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
                     <Input v-model="search" class="h-8 pl-7 text-xs" placeholder="Search name, code, email…" />
                 </div>
+                <!-- A plain link, not an Inertia <Link>: the server answers with a file download -->
+                <Button v-if="registrations.length" as-child size="sm" variant="outline" class="h-8 shrink-0 text-xs">
+                    <a :href="route('batches.registration.export', batchId)" title="Download everyone who registered, with their answers">
+                        <Download class="mr-1 h-3 w-3" /> Download CSV
+                    </a>
+                </Button>
                 <Button
                     v-if="canManage && counts.pending"
                     size="sm"
