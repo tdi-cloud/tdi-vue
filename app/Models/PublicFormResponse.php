@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use Database\Factories\PublicFormResponseFactory;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -22,6 +23,9 @@ class PublicFormResponse extends Model
 {
     /** @use HasFactory<PublicFormResponseFactory> */
     use HasFactory;
+
+    /** Stands for "no region on record" where regions are picked, e.g. in the CSV download. */
+    public const NO_REGION = '__none__';
 
     /**
      * @var list<string>
@@ -60,6 +64,28 @@ class PublicFormResponse extends Model
     public function form(): BelongsTo
     {
         return $this->belongsTo(PublicForm::class, 'form_slug', 'slug');
+    }
+
+    /**
+     * Only the responses from these regions (NO_REGION for the ones without a
+     * region on record); an empty list means every region.
+     *
+     * @param  Builder<PublicFormResponse>  $query
+     * @param  list<string>  $regions
+     */
+    public function scopeInRegions(Builder $query, array $regions): void
+    {
+        if ($regions === []) {
+            return;
+        }
+
+        $query->where(function (Builder $inner) use ($regions) {
+            $inner->whereIn('region', array_values(array_diff($regions, [self::NO_REGION])));
+
+            if (in_array(self::NO_REGION, $regions, true)) {
+                $inner->orWhereNull('region')->orWhere('region', '');
+            }
+        });
     }
 
     /**

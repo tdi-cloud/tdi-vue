@@ -11,8 +11,10 @@ use App\Support\FlashMessage;
 use App\Support\LiteMode;
 use App\Support\PublicForms\PublicFormDashboard;
 use App\Support\PublicForms\PublicFormDefinition;
+use App\Support\PublicForms\PublicFormNonRespondents;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -25,13 +27,14 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
  * Admin side of the public forms: the list of forms (and creating new ones),
- * and for each form its responses (list, delete, CSV export), its question
- * editor (see PublicFormEditorController) and its settings: public link,
- * title and description, open/close, background picture and header picture.
+ * and for each form its responses (list, delete, CSV per region), the employees
+ * who have not answered yet (list, CSV export), its question editor (see
+ * PublicFormEditorController) and its settings: public link, title and
+ * description, open/close, background picture and header picture.
  */
 class PublicFormAdminController extends Controller
 {
-    public const TABS = ['dashboard', 'responses', 'questions', 'settings'];
+    public const TABS = ['dashboard', 'responses', 'not-responded', 'questions', 'settings'];
 
     // GET /public-forms
     public function index(): Response
@@ -158,6 +161,7 @@ class PublicFormAdminController extends Controller
         $total = PublicFormResponse::where('form_slug', $slug)->count();
         $tab = $request->query('tab');
         $dashboardFilters = $this->dashboardFilters($request);
+        $nonRespondentFilters = $this->nonRespondentFilters($request);
 
         return Inertia::render('PublicForms/Admin/Show', [
             'form' => $this->formData($form, count($definition->questions())),
@@ -169,9 +173,16 @@ class PublicFormAdminController extends Controller
                 'total' => $total,
                 'emails_not_sent' => PublicFormResponse::where('form_slug', $slug)->whereNull('confirmation_sent_at')->count(),
             ],
+            // For the CSV download's region picker; not needed when only the list is reloaded.
+            'responseRegions' => fn () => $this->responseRegions($slug),
             'defaultBackgroundUrl' => SiteImage::urlFor(PublicForm::DEFAULT_BACKGROUND_KEY),
             // Loaded right after the page, so the other tabs open without waiting for it.
             'dashboard' => Inertia::defer(fn () => (new PublicFormDashboard($form))->summary($dashboardFilters)),
+            // Its own group, so it loads alongside the dashboard instead of after it.
+            'nonRespondents' => Inertia::defer(
+                fn () => (new PublicFormNonRespondents($form))->summary($nonRespondentFilters, LiteMode::perPage($request, 20)),
+                'non-respondents',
+            ),
             'initialTab' => in_array($tab, self::TABS, true) ? $tab : ($total > 0 ? 'dashboard' : 'questions'),
         ]);
     }
@@ -356,13 +367,15 @@ class PublicFormAdminController extends Controller
     }
 
     // GET /public-forms/{slug}/export
-    public function export(string $slug): StreamedResponse
+    // Every response, or only the ones from the regions picked (?regions[]=NCR&regions[]=...).
+    public function export(Request $request, string $slug): StreamedResponse
     {
         $form = PublicForm::findBySlugOrFail($slug);
         $definition = $form->definition();
-        $filename = Str::slug($form->title).'-responses-'.now()->format('Ymd-His').'.csv';
+        $regions = $this->exportRegions($request);
+        $filename = Str::slug($form->title).'-responses-'.$this->regionsFilenamePart($regions).now()->format('Ymd-His').'.csv';
 
-        return response()->streamDownload(function () use ($form, $definition) {
+        return response()->streamDownload(function () use ($form, $definition, $regions) {
             $out = fopen('php://output', 'w');
 
             // BOM so Excel opens the Filipino and accented characters correctly
@@ -373,7 +386,7 @@ class PublicFormAdminController extends Controller
                 'Sex', 'Region', 'Office', 'Office/Division', 'Email', 'Confirmation Email Sent',
             ], $definition->exportHeaders()));
 
-            PublicFormResponse::where('form_slug', $form->slug)->chunkById(500, function ($responses) use ($out, $form, $definition) {
+            PublicFormResponse::where('form_slug', $form->slug)->inRegions($regions)->chunkById(500, function ($responses) use ($out, $form, $definition) {
                 foreach ($responses as $response) {
                     $response->setRelation('form', $form);
                     $employee = $response->employee ?? [];
@@ -403,6 +416,45 @@ class PublicFormAdminController extends Controller
         ]);
     }
 
+    // GET /public-forms/{slug}/not-responded/export
+    // The employees who have not answered, with the same search and filters as the Not Yet Responded tab.
+    public function exportNonRespondents(Request $request, string $slug): StreamedResponse
+    {
+        $form = PublicForm::findBySlugOrFail($slug);
+        $nonRespondents = new PublicFormNonRespondents($form);
+        $filters = $this->nonRespondentFilters($request);
+        $filename = Str::slug($form->title).'-not-yet-responded-'.now()->format('Ymd-His').'.csv';
+
+        return response()->streamDownload(function () use ($nonRespondents, $filters) {
+            $out = fopen('php://output', 'w');
+
+            // BOM so Excel opens the Filipino and accented characters correctly
+            fwrite($out, "\xEF\xBB\xBF");
+
+            fputcsv($out, ['EMPCODE', 'Name', 'Position', 'Salary Grade', 'Plantilla Status', 'Sex', 'Region', 'Office', 'Office/Division', 'Email']);
+
+            foreach ($nonRespondents->query($filters)->cursor() as $employee) {
+                fputcsv($out, [
+                    $employee->EMPCODE,
+                    $employee->name,
+                    $employee->POSITION,
+                    $employee->SG,
+                    $employee->getAttribute('PLANTILLA STATUS'),
+                    $employee->SEX,
+                    $employee->REGION,
+                    $employee->OFFICE,
+                    $employee->getAttribute('OFFICE/DIVISION'),
+                    $employee->getAttribute('user_email'),
+                ]);
+            }
+
+            fclose($out);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+            'Cache-Control' => 'no-store, no-cache, must-revalidate',
+        ]);
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -419,6 +471,68 @@ class PublicFormAdminController extends Controller
             'hide_background' => $form->hide_background,
             'header_image_url' => $form->headerImageUrl(),
         ]);
+    }
+
+    /**
+     * The regions that have responses and how many each has, for the CSV
+     * download's region picker. Responses without a region come last.
+     *
+     * @return list<array{value: string, label: string, count: int}>
+     */
+    private function responseRegions(string $slug): array
+    {
+        $counts = PublicFormResponse::where('form_slug', $slug)
+            ->selectRaw('region, COUNT(*) as responses_count')
+            ->groupBy('region')
+            ->orderBy('region')
+            ->get();
+
+        [$withoutRegion, $withRegion] = $counts->partition(fn (PublicFormResponse $row) => blank($row->region));
+
+        $regions = $withRegion->map(fn (PublicFormResponse $row) => [
+            'value' => $row->region,
+            'label' => $row->region,
+            'count' => (int) $row->responses_count,
+        ])->values()->all();
+
+        if ($withoutRegion->isNotEmpty()) {
+            $regions[] = [
+                'value' => PublicFormResponse::NO_REGION,
+                'label' => 'Not stated',
+                'count' => (int) $withoutRegion->sum('responses_count'),
+            ];
+        }
+
+        return $regions;
+    }
+
+    /**
+     * The regions picked for the CSV download; an empty list means all of them.
+     *
+     * @return list<string>
+     */
+    private function exportRegions(Request $request): array
+    {
+        return collect(Arr::wrap($request->query('regions')))
+            ->filter(fn (mixed $region) => is_string($region) && trim($region) !== '')
+            ->unique()
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Names the regions in the CSV's filename: nothing for all regions, the
+     * region itself for one, or how many there are ("3-regions-").
+     *
+     * @param  list<string>  $regions
+     */
+    private function regionsFilenamePart(array $regions): string
+    {
+        return match (count($regions)) {
+            0 => '',
+            1 => ($regions[0] === PublicFormResponse::NO_REGION ? 'no-region' : Str::slug(Str::limit($regions[0], 60, ''))).'-',
+            default => count($regions).'-regions-',
+        };
     }
 
     /**
@@ -490,6 +604,21 @@ class PublicFormAdminController extends Controller
         }
 
         return $filters;
+    }
+
+    /**
+     * The Not Yet Responded tab's search and filters from the query string,
+     * kept apart from the Responses search and the Dashboard filters.
+     *
+     * @return array{search: string|null, region: string|null, office: string|null}
+     */
+    private function nonRespondentFilters(Request $request): array
+    {
+        return [
+            'search' => $this->nullableText($request->string('nr_search')->limit(100, '')->toString()),
+            'region' => $this->nullableText($request->string('nr_region')->limit(100, '')->toString()),
+            'office' => $this->nullableText($request->string('nr_office')->limit(150, '')->toString()),
+        ];
     }
 
     private function nullableText(?string $value): ?string

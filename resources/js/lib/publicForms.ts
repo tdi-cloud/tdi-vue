@@ -247,6 +247,48 @@ export interface FormDashboardData {
     removed_questions: DashboardQuestion[];
 }
 
+/* ── Responses (admin) ── */
+
+/** A region with responses, for the CSV download's region picker. */
+export interface ResponseRegion {
+    /** What the download link sends; a marker for the responses without a region. */
+    value: string;
+    label: string;
+    count: number;
+}
+
+/* ── Not Yet Responded (admin), as App\Support\PublicForms\PublicFormNonRespondents::summary() returns it ── */
+
+export interface NonRespondentFilters {
+    search: string | null;
+    region: string | null;
+    office: string | null;
+}
+
+export interface NonRespondentRow {
+    empcode: string;
+    name: string;
+    position: string | null;
+    office_division: string | null;
+    region: string | null;
+    /** From the employee's account, if they have one. */
+    email: string | null;
+}
+
+export interface NonRespondentsData {
+    filters: NonRespondentFilters;
+    filter_options: { regions: string[]; offices: string[] };
+    /** For the region and office picked; the search only narrows the list. */
+    totals: { employees: number; responded: number; not_responded: number };
+    employees: {
+        data: NonRespondentRow[];
+        current_page: number;
+        last_page: number;
+        total: number;
+        links: { url: string | null; label: string; active: boolean }[];
+    };
+}
+
 export function hasDashboardFilters(filters: DashboardFilters): boolean {
     return Boolean(filters.region || filters.office || filters.from || filters.to);
 }

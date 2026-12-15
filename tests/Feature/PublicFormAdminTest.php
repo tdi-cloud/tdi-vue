@@ -672,3 +672,51 @@ test('the CSV export has the employee details and one column per question, with 
         ->toBe('3 — Satisfied')
         ->and($cell('Q13 Would you recommend LinkedIn Learning to other TESDA personnel?'))->toBe('');
 });
+
+/** Two responses from NCR, one from Region VII, one from CAR and two without a region. */
+function responsesPerRegion(): void
+{
+    foreach (['EMP-NCR-1' => 'NCR', 'EMP-NCR-2' => 'NCR', 'EMP-VII-1' => 'Region VII', 'EMP-CAR-1' => 'CAR', 'EMP-NONE-1' => null, 'EMP-NONE-2' => ''] as $empcode => $region) {
+        PublicFormResponse::factory()->create(['empcode' => $empcode, 'region' => $region]);
+    }
+
+    // Another form's responses never mix in.
+    PublicFormResponse::factory()->create(['empcode' => 'EMP-OTHER', 'form_slug' => PublicForm::factory()->create()->slug]);
+}
+
+test('the responses page lists the regions with responses and their counts for the CSV download', function () {
+    responsesPerRegion();
+
+    $this->actingAs(publicFormAdmin())
+        ->get(route('public-forms.admin.show', 'ld-survey-2026'))
+        ->assertInertia(fn ($page) => $page->where('responseRegions', [
+            ['value' => 'CAR', 'label' => 'CAR', 'count' => 1],
+            ['value' => 'NCR', 'label' => 'NCR', 'count' => 2],
+            ['value' => 'Region VII', 'label' => 'Region VII', 'count' => 1],
+            ['value' => PublicFormResponse::NO_REGION, 'label' => 'Not stated', 'count' => 2],
+        ]));
+});
+
+test('the CSV export can be limited to the regions picked', function (mixed $regions, array $empcodes, string $filenamePart) {
+    $this->freezeTime();
+    responsesPerRegion();
+
+    $response = $this->actingAs(publicFormAdmin())
+        ->get(route('public-forms.admin.export', array_filter(['slug' => 'ld-survey-2026', 'regions' => $regions])));
+
+    $response->assertOk()
+        ->assertDownload("learning-and-development-survey-responses-{$filenamePart}".now()->format('Ymd-His').'.csv');
+
+    $rows = array_map('str_getcsv', preg_split('/\r?\n/', trim(ltrim($response->streamedContent(), "\xEF\xBB\xBF"))));
+    $headers = array_shift($rows);
+
+    expect(array_column($rows, array_search('EMPCODE', $headers, true)))->toBe($empcodes);
+})->with([
+    'all regions' => [null, ['EMP-NCR-1', 'EMP-NCR-2', 'EMP-VII-1', 'EMP-CAR-1', 'EMP-NONE-1', 'EMP-NONE-2'], ''],
+    'one region' => [['Region VII'], ['EMP-VII-1'], 'region-vii-'],
+    'one region, not as a list' => ['NCR', ['EMP-NCR-1', 'EMP-NCR-2'], 'ncr-'],
+    'several regions' => [['NCR', 'CAR'], ['EMP-NCR-1', 'EMP-NCR-2', 'EMP-CAR-1'], '2-regions-'],
+    'responses without a region' => [[PublicFormResponse::NO_REGION], ['EMP-NONE-1', 'EMP-NONE-2'], 'no-region-'],
+    'a region and those without one' => [['CAR', PublicFormResponse::NO_REGION], ['EMP-CAR-1', 'EMP-NONE-1', 'EMP-NONE-2'], '2-regions-'],
+    'a region without responses' => [['Region I'], [], 'region-i-'],
+]);

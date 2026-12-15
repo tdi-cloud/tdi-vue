@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import EmptyState from '@/components/EmptyState.vue';
+import DownloadResponsesDialog from '@/components/public-forms/admin/DownloadResponsesDialog.vue';
 import FormQuestionsEditor from '@/components/public-forms/admin/FormQuestionsEditor.vue';
+import NotRespondedPanel from '@/components/public-forms/admin/NotRespondedPanel.vue';
 import FormDashboard from '@/components/public-forms/dashboard/FormDashboard.vue';
 import PublicLinkField from '@/components/public-forms/PublicLinkField.vue';
 import SearchEmptyState from '@/components/SearchEmptyState.vue';
@@ -10,7 +12,15 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { useConfirm } from '@/composables/useConfirm';
 import AppLayout from '@/layouts/AppLayout.vue';
-import { type EditorData, type FormDashboardData, type PublicFormSummary, type ReadableAnswer, type SurveySection } from '@/lib/publicForms';
+import {
+    type EditorData,
+    type FormDashboardData,
+    type NonRespondentsData,
+    type PublicFormSummary,
+    type ReadableAnswer,
+    type ResponseRegion,
+    type SurveySection,
+} from '@/lib/publicForms';
 import { registrationTheme } from '@/lib/registrationThemes';
 import { type BreadcrumbItem } from '@/types';
 import { Head, Link, router, useForm } from '@inertiajs/vue3';
@@ -33,6 +43,7 @@ import {
     Trash2,
     Type,
     Upload,
+    UserX,
 } from 'lucide-vue-next';
 import { computed, reactive, ref, watch } from 'vue';
 
@@ -67,7 +78,7 @@ interface ResponseRow {
     answers: ReadableAnswer[];
 }
 
-type Tab = 'dashboard' | 'responses' | 'questions' | 'settings';
+type Tab = 'dashboard' | 'responses' | 'not-responded' | 'questions' | 'settings';
 
 const props = defineProps<{
     form: AdminPublicForm;
@@ -82,10 +93,14 @@ const props = defineProps<{
     };
     filters: { search: string };
     stats: { total: number; emails_not_sent: number };
+    /** The regions with responses, for the CSV download. */
+    responseRegions: ResponseRegion[];
     /** The site-wide default background (Homepage Images). */
     defaultBackgroundUrl: string;
     /** Deferred: loads right after the page, so it is undefined at first. */
     dashboard?: FormDashboardData;
+    /** Deferred: the employees in the employee list who have not answered yet. */
+    nonRespondents?: NonRespondentsData;
     initialTab: Tab;
 }>();
 
@@ -105,6 +120,7 @@ const tab = ref<Tab>(props.initialTab);
 const TABS = computed<{ value: Tab; label: string; count?: number; icon: typeof Inbox }[]>(() => [
     { value: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { value: 'responses', label: 'Responses', count: props.stats.total, icon: Inbox },
+    { value: 'not-responded', label: 'Not Yet Responded', count: props.nonRespondents?.totals.not_responded, icon: UserX },
     { value: 'questions', label: 'Questions', count: props.form.question_count, icon: ListChecks },
     { value: 'settings', label: 'Settings', icon: Settings2 },
 ]);
@@ -359,6 +375,8 @@ watch(search, () => {
     }, 350);
 });
 
+const downloadOpen = ref(false);
+
 const expanded = reactive(new Set<number>());
 
 function toggleAnswers(id: number): void {
@@ -462,6 +480,9 @@ async function deleteResponse(response: ResponseRow): Promise<void> {
 
             <!-- Dashboard: the summary of every response -->
             <FormDashboard v-if="tab === 'dashboard'" :form="form" :dashboard="dashboard" @show-responses="showResponses" />
+
+            <!-- Not Yet Responded: employees in the employee list without a response -->
+            <NotRespondedPanel v-if="tab === 'not-responded'" :form-slug="form.slug" :data="nonRespondents" />
 
             <!-- Questions -->
             <FormQuestionsEditor
@@ -803,11 +824,20 @@ async function deleteResponse(response: ResponseRow): Promise<void> {
                                 aria-label="Search responses"
                             />
                         </div>
-                        <Button as-child size="sm" variant="outline" class="h-8 shrink-0 text-xs">
-                            <a :href="route('public-forms.admin.export', form.slug)"><Download class="mr-1 h-3 w-3" /> Download CSV</a>
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            class="h-8 shrink-0 text-xs"
+                            :disabled="!stats.total"
+                            @click="downloadOpen = true"
+                        >
+                            <Download class="mr-1 h-3 w-3" /> Download CSV
                         </Button>
                     </div>
                 </div>
+
+                <DownloadResponsesDialog v-model:open="downloadOpen" :form-slug="form.slug" :regions="responseRegions" />
 
                 <SearchEmptyState
                     v-if="!responses.data.length && search.trim()"
