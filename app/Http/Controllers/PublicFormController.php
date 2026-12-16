@@ -2,24 +2,21 @@
 
 namespace App\Http\Controllers;
 
-use App\Mail\PublicFormResponseReceivedMail;
 use App\Models\Employee;
 use App\Models\ProgramRegistration;
 use App\Models\PublicForm;
 use App\Models\PublicFormResponse;
 use App\Models\SiteImage;
+use App\Support\PublicForms\PublicFormConfirmation;
 use App\Support\PublicForms\PublicFormDefinition;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Inertia\Response;
-use Throwable;
 
 /**
  * The public (no login) forms, such as the Learning and Development Survey.
@@ -128,7 +125,7 @@ class PublicFormController extends Controller
     }
 
     // POST /forms/{slug}
-    public function submit(Request $request, string $slug): RedirectResponse
+    public function submit(Request $request, PublicFormConfirmation $confirmation, string $slug): RedirectResponse
     {
         $form = PublicForm::findBySlugOrFail($slug);
 
@@ -181,7 +178,7 @@ class PublicFormController extends Controller
         }
 
         $response->setRelation('form', $form);
-        $emailSent = $this->sendConfirmation($response, $definition);
+        $emailSent = $confirmation->send($response, $definition);
 
         return redirect()->route('public-forms.success', $slug)->with(self::RECEIPT_SESSION_KEY, [
             'reference' => $response->reference,
@@ -243,27 +240,5 @@ class PublicFormController extends Controller
         return ValidationException::withMessages([
             'empcode' => "{$employee->name} has already answered this form. Each employee can answer it only once.",
         ]);
-    }
-
-    /**
-     * Sends the confirmation right away. A failed email doesn't undo the
-     * response: it's logged, and the success page says the email didn't go out.
-     */
-    private function sendConfirmation(PublicFormResponse $response, PublicFormDefinition $definition): bool
-    {
-        try {
-            Mail::to($response->email)->send(new PublicFormResponseReceivedMail($response, $definition));
-        } catch (Throwable $e) {
-            Log::error('Failed to send public form confirmation email', [
-                'public_form_response_id' => $response->id,
-                'error' => $e->getMessage(),
-            ]);
-
-            return false;
-        }
-
-        $response->update(['confirmation_sent_at' => now()]);
-
-        return true;
     }
 }

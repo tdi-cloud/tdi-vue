@@ -39,6 +39,7 @@ import {
     PanelTop,
     Pencil,
     Search,
+    Send,
     Settings2,
     Trash2,
     Type,
@@ -397,6 +398,23 @@ function answersBySection(answers: ReadableAnswer[]): { key: string; title: stri
     groups.push({ key: 'removed', title: 'Removed questions', answers: answers.filter((answer) => answer.removed) });
 
     return groups.filter((group) => group.answers.length > 0);
+}
+
+/** The response whose confirmation email is being sent again. */
+const resendingId = ref<number | null>(null);
+
+function resendConfirmation(response: ResponseRow): void {
+    resendingId.value = response.id;
+    router.post(
+        route('public-forms.admin.responses.resend-confirmation', { slug: props.form.slug, publicFormResponse: response.id }),
+        {},
+        {
+            preserveScroll: true,
+            onFinish: () => {
+                resendingId.value = null;
+            },
+        },
+    );
 }
 
 async function deleteResponse(response: ResponseRow): Promise<void> {
@@ -884,7 +902,22 @@ async function deleteResponse(response: ResponseRow): Promise<void> {
                             <div class="flex shrink-0 flex-col items-start gap-1.5 text-[11px] text-muted-foreground sm:items-end">
                                 <span class="font-mono font-semibold text-foreground">{{ response.reference }}</span>
                                 <span>{{ response.submitted_at }}</span>
-                                <div class="flex items-center gap-1">
+                                <div class="flex flex-wrap items-center gap-1">
+                                    <Button
+                                        v-if="!response.confirmation_sent"
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        class="h-7 border-amber-200 text-xs text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:border-amber-900 dark:text-amber-300 dark:hover:bg-amber-950/30"
+                                        :disabled="resendingId !== null"
+                                        :aria-label="`Resend the confirmation email to ${response.name}`"
+                                        :title="`Send the confirmation email to ${response.email}`"
+                                        @click="resendConfirmation(response)"
+                                    >
+                                        <LoaderCircle v-if="resendingId === response.id" class="mr-1 h-3 w-3 animate-spin" />
+                                        <Send v-else class="mr-1 h-3 w-3" />
+                                        {{ resendingId === response.id ? 'Sending…' : 'Resend Email' }}
+                                    </Button>
                                     <Button
                                         type="button"
                                         size="sm"

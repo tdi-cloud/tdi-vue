@@ -1,5 +1,6 @@
 <?php
 
+use App\Mail\PublicFormResponseReceivedMail;
 use App\Models\PublicForm;
 use App\Models\PublicFormQuestion;
 use App\Models\PublicFormResponse;
@@ -8,6 +9,7 @@ use App\Models\SiteImage;
 use App\Models\User;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
 
 function publicFormAdmin(string $access = 'admin'): User
@@ -596,6 +598,60 @@ test('a form with responses cannot be deleted', function () {
 
     expect(PublicForm::where('slug', 'ld-survey-2026')->exists())->toBeTrue()
         ->and(PublicFormResponse::count())->toBe(1);
+});
+
+test('admins can resend a confirmation email that did not go out', function () {
+    Mail::fake();
+    $this->freezeSecond();
+    $response = PublicFormResponse::factory()->create(['email' => 'maria.santos@example.com', 'confirmation_sent_at' => null]);
+
+    $this->actingAs(publicFormAdmin())
+        ->post(route('public-forms.admin.responses.resend-confirmation', ['slug' => 'ld-survey-2026', 'publicFormResponse' => $response->id]))
+        ->assertSessionHas('success', fn (array $flash) => $flash['title'] === 'Confirmation email sent')
+        ->assertSessionMissing('error');
+
+    Mail::assertSent(PublicFormResponseReceivedMail::class, fn (PublicFormResponseReceivedMail $mail) => $mail->hasTo('maria.santos@example.com')
+        && $mail->response->is($response)
+        && $mail->formTitle() === surveyForm()->title);
+    Mail::assertSentCount(1);
+
+    expect($response->fresh()->confirmation_sent_at->equalTo(now()))->toBeTrue();
+});
+
+test('a confirmation email that already went out is not sent twice', function () {
+    Mail::fake();
+    $response = PublicFormResponse::factory()->create(['confirmation_sent_at' => now()->subDay()]);
+
+    $this->actingAs(publicFormAdmin())
+        ->post(route('public-forms.admin.responses.resend-confirmation', ['slug' => 'ld-survey-2026', 'publicFormResponse' => $response->id]))
+        ->assertSessionHas('error', fn (array $flash) => $flash['title'] === 'Email already sent');
+
+    Mail::assertNothingSent();
+});
+
+test('a resend that fails says so and the email stays marked as not sent', function () {
+    $response = PublicFormResponse::factory()->create(['confirmation_sent_at' => null]);
+    Mail::shouldReceive('to')->once()->andThrow(new RuntimeException('SMTP is down'));
+
+    $this->actingAs(publicFormAdmin())
+        ->post(route('public-forms.admin.responses.resend-confirmation', ['slug' => 'ld-survey-2026', 'publicFormResponse' => $response->id]))
+        ->assertSessionHas('error', fn (array $flash) => $flash['title'] === "The email didn't go out")
+        ->assertSessionMissing('success');
+
+    expect($response->fresh()->confirmation_sent_at)->toBeNull();
+});
+
+test('only admins can resend a confirmation email, and only through its own form', function () {
+    Mail::fake();
+    $response = PublicFormResponse::factory()->create(['confirmation_sent_at' => null]);
+    $other = PublicForm::factory()->withQuestions()->create();
+    $link = fn (string $slug) => route('public-forms.admin.responses.resend-confirmation', ['slug' => $slug, 'publicFormResponse' => $response->id]);
+
+    $this->post($link('ld-survey-2026'))->assertRedirect(route('login'));
+    $this->actingAs(publicFormAdmin('user'))->post($link('ld-survey-2026'))->assertForbidden();
+    $this->actingAs(publicFormAdmin())->post($link($other->slug))->assertNotFound();
+
+    Mail::assertNothingSent();
 });
 
 test('admins can delete one response, and that employee can answer again', function () {

@@ -274,6 +274,7 @@ Route::middleware(['auth', 'verified', 'admin'])->group(function () {
     Route::get('/public-forms/{slug}/export', [PublicFormAdminController::class, 'export'])->name('public-forms.admin.export');
     Route::get('/public-forms/{slug}/not-responded/export', [PublicFormAdminController::class, 'exportNonRespondents'])->name('public-forms.admin.non-respondents.export');
     Route::delete('/public-forms/{slug}/responses/{publicFormResponse}', [PublicFormAdminController::class, 'destroyResponse'])->name('public-forms.admin.responses.destroy');
+    Route::post('/public-forms/{slug}/responses/{publicFormResponse}/resend-confirmation', [PublicFormAdminController::class, 'resendConfirmation'])->name('public-forms.admin.responses.resend-confirmation');
     Route::post('/public-forms/{slug}/background', [PublicFormAdminController::class, 'uploadBackground'])->name('public-forms.admin.background.upload');
     Route::put('/public-forms/{slug}/background', [PublicFormAdminController::class, 'updateBackground'])->name('public-forms.admin.background.update');
     Route::delete('/public-forms/{slug}/background', [PublicFormAdminController::class, 'destroyBackground'])->name('public-forms.admin.background.destroy');

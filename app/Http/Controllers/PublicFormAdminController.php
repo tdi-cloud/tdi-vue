@@ -9,6 +9,7 @@ use App\Models\PublicFormSection;
 use App\Models\SiteImage;
 use App\Support\FlashMessage;
 use App\Support\LiteMode;
+use App\Support\PublicForms\PublicFormConfirmation;
 use App\Support\PublicForms\PublicFormDashboard;
 use App\Support\PublicForms\PublicFormDefinition;
 use App\Support\PublicForms\PublicFormNonRespondents;
@@ -27,8 +28,9 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
  * Admin side of the public forms: the list of forms (and creating new ones),
- * and for each form its responses (list, delete, CSV per region), the employees
- * who have not answered yet (list, CSV export), its question editor (see
+ * and for each form its responses (list, delete, resend the confirmation email,
+ * CSV per region), the employees who have not answered yet (list, CSV export),
+ * its question editor (see
  * PublicFormEditorController) and its settings: public link, title and
  * description, open/close, background picture and header picture.
  */
@@ -364,6 +366,37 @@ class PublicFormAdminController extends Controller
         $publicFormResponse->delete();
 
         return back()->with('success', FlashMessage::make('Response deleted', "{$publicFormResponse->full_name}'s answers were deleted, so they can answer the form again."));
+    }
+
+    // POST /public-forms/{slug}/responses/{publicFormResponse}/resend-confirmation
+    // For a confirmation email that didn't go out, e.g. while the mail server was down.
+    public function resendConfirmation(PublicFormConfirmation $confirmation, string $slug, PublicFormResponse $publicFormResponse): RedirectResponse
+    {
+        abort_unless($publicFormResponse->form_slug === $slug, 404);
+
+        // e.g. another admin resent it first; the employee shouldn't get it twice.
+        if ($publicFormResponse->confirmation_sent_at !== null) {
+            return back()->with('error', FlashMessage::make(
+                'Email already sent',
+                "{$publicFormResponse->full_name} already got the confirmation email, so it was not sent again.",
+            ));
+        }
+
+        $form = PublicForm::findBySlugOrFail($slug);
+        $publicFormResponse->setRelation('form', $form);
+
+        if (! $confirmation->send($publicFormResponse, $form->definition())) {
+            return back()->with('error', FlashMessage::make(
+                "The email didn't go out",
+                "We could not email {$publicFormResponse->full_name} at {$publicFormResponse->email}. Their answers are still saved.",
+                'Check the mail settings of the server, then try again.',
+            ));
+        }
+
+        return back()->with('success', FlashMessage::make(
+            'Confirmation email sent',
+            "{$publicFormResponse->full_name} was emailed their reference number and answers at {$publicFormResponse->email}.",
+        ));
     }
 
     // GET /public-forms/{slug}/export
