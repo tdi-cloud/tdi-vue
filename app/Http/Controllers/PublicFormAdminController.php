@@ -13,10 +13,13 @@ use App\Support\PublicForms\PublicFormConfirmation;
 use App\Support\PublicForms\PublicFormDashboard;
 use App\Support\PublicForms\PublicFormDefinition;
 use App\Support\PublicForms\PublicFormNonRespondents;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -129,19 +132,7 @@ class PublicFormAdminController extends Controller
         $search = trim($request->string('search')->toString());
         $emailNotSent = $request->boolean('email_not_sent');
 
-        $responsesQuery = PublicFormResponse::where('form_slug', $slug)
-            ->when($emailNotSent, fn ($query) => $query->whereNull('confirmation_sent_at'))
-            ->when($search !== '', function ($query) use ($search) {
-                $query->where(function ($inner) use ($search) {
-                    $inner->where('full_name', 'like', "%{$search}%")
-                        ->orWhere('empcode', 'like', "%{$search}%")
-                        ->orWhere('email', 'like', "%{$search}%")
-                        ->orWhere('office_division', 'like', "%{$search}%")
-                        ->orWhere('region', 'like', "%{$search}%");
-                });
-            })
-            ->latest()
-            ->latest('id');
+        $responsesQuery = $this->responsesQuery($slug, $search, $emailNotSent)->latest()->latest('id');
 
         $perPage = LiteMode::perPage($request, 15);
         $responses = (clone $responsesQuery)->paginate($perPage);
@@ -410,6 +401,32 @@ class PublicFormAdminController extends Controller
         ));
     }
 
+    // POST /public-forms/{slug}/responses/resend-confirmations
+    // "Resend All": one small batch of the unsent emails in the list (with its search).
+    // The page repeats this until nothing is left, so it needs no queue worker.
+    public function resendConfirmations(Request $request, PublicFormConfirmation $confirmation, string $slug): JsonResponse
+    {
+        $form = PublicForm::findBySlugOrFail($slug);
+        $data = $request->validate([
+            'search' => ['nullable', 'string', 'max:255'],
+            'after_id' => ['nullable', 'integer', 'min:0'],
+        ]);
+
+        // One batch at a time per form, so two admins can't email the same person twice.
+        $lock = Cache::lock("public-form-resend:{$form->id}", 120);
+        abort_unless($lock->get(), 409, 'Another admin is resending these emails right now. Wait for them to finish, then check the list again.');
+
+        try {
+            return response()->json($confirmation->sendBatch(
+                $this->responsesQuery($slug, trim($data['search'] ?? ''), emailNotSent: true),
+                $form,
+                (int) ($data['after_id'] ?? 0),
+            ));
+        } finally {
+            $lock->release();
+        }
+    }
+
     // GET /public-forms/{slug}/export
     // Every response, or only the ones from the regions picked (?regions[]=NCR&regions[]=...).
     public function export(Request $request, string $slug): StreamedResponse
@@ -648,6 +665,26 @@ class PublicFormAdminController extends Controller
         }
 
         return $filters;
+    }
+
+    /**
+     * The form's responses that match the Responses tab's search and filter.
+     *
+     * @return Builder<PublicFormResponse>
+     */
+    private function responsesQuery(string $slug, string $search, bool $emailNotSent): Builder
+    {
+        return PublicFormResponse::where('form_slug', $slug)
+            ->when($emailNotSent, fn (Builder $query) => $query->whereNull('confirmation_sent_at'))
+            ->when($search !== '', function (Builder $query) use ($search) {
+                $query->where(function (Builder $inner) use ($search) {
+                    $inner->where('full_name', 'like', "%{$search}%")
+                        ->orWhere('empcode', 'like', "%{$search}%")
+                        ->orWhere('email', 'like', "%{$search}%")
+                        ->orWhere('office_division', 'like', "%{$search}%")
+                        ->orWhere('region', 'like', "%{$search}%");
+                });
+            });
     }
 
     /**

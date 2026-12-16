@@ -11,6 +11,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { useConfirm } from '@/composables/useConfirm';
+import { useResendAllEmails } from '@/composables/useResendAllEmails';
 import AppLayout from '@/layouts/AppLayout.vue';
 import {
     type EditorData,
@@ -431,6 +432,21 @@ function resendConfirmation(response: ResponseRow): void {
             },
         },
     );
+}
+
+const resendAll = reactive(useResendAllEmails(props.form.slug));
+
+/** Everyone in the list as it's shown now, so also narrowed by the search. */
+async function resendAllEmails(): Promise<void> {
+    const total = props.responses.total;
+    const listSearch = props.filters.search;
+    const people = total === 1 ? 'the 1 person' : `all ${total.toLocaleString()} people`;
+
+    const confirmed = await confirmDialog(
+        `Send the confirmation email to ${people} in this list${listSearch ? ` (search: "${listSearch}")` : ''}? Keep this page open until it finishes. If the mail server stops accepting emails, e.g. at its daily limit, the rest stay in the list for later.`,
+        { title: 'Resend all emails?', confirmText: 'Resend All', variant: 'default' },
+    );
+    if (confirmed) await resendAll.start(listSearch, total);
 }
 
 async function deleteResponse(response: ResponseRow): Promise<void> {
@@ -879,31 +895,100 @@ async function deleteResponse(response: ResponseRow): Promise<void> {
                     </div>
                 </div>
 
-                <div
-                    v-if="stats.emails_not_sent || emailNotSentOnly"
-                    class="flex flex-wrap items-center gap-1.5"
-                    role="radiogroup"
-                    aria-label="Responses to show"
-                >
-                    <button
-                        v-for="choice in [
-                            { value: false, label: 'All', count: stats.total },
-                            { value: true, label: 'Email not sent', count: stats.emails_not_sent },
-                        ]"
-                        :key="choice.label"
+                <div v-if="stats.emails_not_sent || emailNotSentOnly" class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex flex-wrap items-center gap-1.5" role="radiogroup" aria-label="Responses to show">
+                        <button
+                            v-for="choice in [
+                                { value: false, label: 'All', count: stats.total },
+                                { value: true, label: 'Email not sent', count: stats.emails_not_sent },
+                            ]"
+                            :key="choice.label"
+                            type="button"
+                            role="radio"
+                            :aria-checked="emailNotSentOnly === choice.value"
+                            class="rounded-full border px-3 py-1 text-xs font-semibold transition-colors"
+                            :class="
+                                emailNotSentOnly === choice.value
+                                    ? 'border-blue-600 bg-blue-600 text-white'
+                                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                            "
+                            @click="emailNotSentOnly = choice.value"
+                        >
+                            {{ choice.label }} ({{ choice.count.toLocaleString() }})
+                        </button>
+                    </div>
+
+                    <Button
+                        v-if="filters.email_not_sent && responses.total && !resendAll.isRunning"
                         type="button"
-                        role="radio"
-                        :aria-checked="emailNotSentOnly === choice.value"
-                        class="rounded-full border px-3 py-1 text-xs font-semibold transition-colors"
-                        :class="
-                            emailNotSentOnly === choice.value
-                                ? 'border-blue-600 bg-blue-600 text-white'
-                                : 'text-muted-foreground hover:bg-muted hover:text-foreground'
-                        "
-                        @click="emailNotSentOnly = choice.value"
+                        size="sm"
+                        class="h-8 shrink-0 bg-blue-600 text-xs hover:bg-blue-700 dark:text-white"
+                        :disabled="resendingId !== null"
+                        @click="resendAllEmails"
                     >
-                        {{ choice.label }} ({{ choice.count.toLocaleString() }})
-                    </button>
+                        <Send class="mr-1 h-3 w-3" /> Resend All ({{ responses.total.toLocaleString() }})
+                    </Button>
+                </div>
+
+                <!-- Resend All: progress, then how it ended -->
+                <div v-if="resendAll.isRunning" class="flex flex-col gap-2 rounded-2xl border bg-background px-4 py-3 sm:px-5">
+                    <div class="flex items-center justify-between gap-3">
+                        <p class="flex items-center gap-1.5 text-sm font-semibold" role="status">
+                            <LoaderCircle class="h-4 w-4 animate-spin text-blue-600" aria-hidden="true" />
+                            {{ resendAll.isStopping ? 'Stopping after this batch…' : 'Sending emails…' }}
+                        </p>
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            class="h-7 shrink-0 text-xs"
+                            :disabled="resendAll.isStopping"
+                            @click="resendAll.stop()"
+                        >
+                            Stop
+                        </Button>
+                    </div>
+                    <div
+                        class="h-1.5 overflow-hidden rounded-full bg-muted"
+                        role="progressbar"
+                        :aria-valuenow="resendAll.percentage"
+                        aria-valuemin="0"
+                        aria-valuemax="100"
+                        aria-label="Emails sent"
+                    >
+                        <div class="h-full rounded-full bg-blue-600 transition-all" :style="{ width: `${resendAll.percentage}%` }" />
+                    </div>
+                    <p class="text-xs text-muted-foreground">
+                        {{ resendAll.progress.sent.toLocaleString() }} of {{ resendAll.progress.total.toLocaleString() }} sent<template
+                            v-if="resendAll.progress.failed"
+                            >, {{ resendAll.progress.failed.toLocaleString() }} failed</template
+                        >. Keep this page open.
+                    </p>
+                </div>
+                <div
+                    v-else-if="resendAll.result"
+                    role="status"
+                    class="flex items-start justify-between gap-3 rounded-2xl border px-4 py-3 text-sm sm:px-5"
+                    :class="
+                        resendAll.result.problem || resendAll.progress.failed
+                            ? 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/20 dark:text-amber-100'
+                            : 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/20 dark:text-emerald-100'
+                    "
+                >
+                    <div class="min-w-0">
+                        <p class="font-semibold">
+                            {{ resendAll.result.problem ? 'Resending stopped: ' : resendAll.result.stopped ? 'You stopped it: ' : ''
+                            }}{{ resendAll.progress.sent.toLocaleString() }} {{ resendAll.progress.sent === 1 ? 'email' : 'emails' }} sent<template
+                                v-if="resendAll.progress.failed"
+                                >, {{ resendAll.progress.failed.toLocaleString() }} failed</template
+                            >.
+                        </p>
+                        <p v-if="resendAll.result.problem" class="mt-0.5 break-words text-xs">Reason: {{ resendAll.result.problem }}</p>
+                        <p v-if="resendAll.result.problem || resendAll.result.stopped || resendAll.progress.failed" class="mt-0.5 text-xs opacity-80">
+                            The ones that didn't go out are still in the list, so you can resend them later.
+                        </p>
+                    </div>
+                    <Button type="button" size="sm" variant="ghost" class="h-7 shrink-0 text-xs" @click="resendAll.dismiss()">Dismiss</Button>
                 </div>
 
                 <DownloadResponsesDialog v-model:open="downloadOpen" :form-slug="form.slug" :regions="responseRegions" />
@@ -973,7 +1058,7 @@ async function deleteResponse(response: ResponseRow): Promise<void> {
                                         size="sm"
                                         variant="outline"
                                         class="h-7 border-amber-200 text-xs text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:border-amber-900 dark:text-amber-300 dark:hover:bg-amber-950/30"
-                                        :disabled="resendingId !== null"
+                                        :disabled="resendingId !== null || resendAll.isRunning"
                                         :aria-label="`Resend the confirmation email to ${response.name}`"
                                         :title="`Send the confirmation email to ${response.email}`"
                                         @click="resendConfirmation(response)"

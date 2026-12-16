@@ -7,8 +7,10 @@ use App\Models\PublicFormResponse;
 use App\Models\PublicFormSection;
 use App\Models\SiteImage;
 use App\Models\User;
+use App\Support\PublicForms\PublicFormConfirmation;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
 
@@ -683,6 +685,96 @@ test('a resend that fails says so and the email stays marked as not sent', funct
         ->assertSessionMissing('success');
 
     expect($response->fresh()->confirmation_sent_at)->toBeNull();
+});
+
+test('Resend All emails everyone in the list in batches, and only them', function () {
+    Mail::fake();
+    $size = PublicFormConfirmation::BATCH_SIZE;
+    $unsent = PublicFormResponse::factory()->count($size + 2)->create(['confirmation_sent_at' => null]);
+    $alreadySent = PublicFormResponse::factory()->create(['confirmation_sent_at' => now()->subDay()]);
+    $otherForm = PublicFormResponse::factory()->create(['form_slug' => PublicForm::factory()->create()->slug, 'confirmation_sent_at' => null]);
+
+    $admin = publicFormAdmin();
+    $link = route('public-forms.admin.responses.resend-confirmations', 'ld-survey-2026');
+
+    $first = $this->actingAs($admin)->postJson($link)
+        ->assertOk()
+        ->assertExactJson(['sent' => $size, 'failed' => 0, 'last_id' => $unsent[$size - 1]->id, 'remaining' => 2, 'problem' => null]);
+
+    $this->actingAs($admin)->postJson($link, ['after_id' => $first->json('last_id')])
+        ->assertExactJson(['sent' => 2, 'failed' => 0, 'last_id' => $unsent->last()->id, 'remaining' => 0, 'problem' => null]);
+
+    Mail::assertSentCount($size + 2);
+    Mail::assertNotSent(PublicFormResponseReceivedMail::class, fn (PublicFormResponseReceivedMail $mail) => $mail->hasTo($alreadySent->email) || $mail->hasTo($otherForm->email));
+
+    expect(PublicFormResponse::where('form_slug', 'ld-survey-2026')->whereNull('confirmation_sent_at')->count())->toBe(0)
+        ->and($otherForm->fresh()->confirmation_sent_at)->toBeNull();
+});
+
+test('Resend All follows the search of the list', function () {
+    Mail::fake();
+    $match = PublicFormResponse::factory()->create(['full_name' => 'Maria Santos', 'confirmation_sent_at' => null]);
+    $other = PublicFormResponse::factory()->create(['full_name' => 'Pedro Reyes', 'confirmation_sent_at' => null]);
+
+    $this->actingAs(publicFormAdmin())
+        ->postJson(route('public-forms.admin.responses.resend-confirmations', 'ld-survey-2026'), ['search' => 'Santos'])
+        ->assertJson(['sent' => 1, 'remaining' => 0]);
+
+    expect($match->fresh()->confirmation_sent_at)->not->toBeNull()
+        ->and($other->fresh()->confirmation_sent_at)->toBeNull();
+});
+
+test('Resend All skips past one failed email, and does not try it again in the same run', function () {
+    [$bad, $good] = PublicFormResponse::factory()->count(2)->create(['confirmation_sent_at' => null]);
+    $pending = Mockery::mock();
+    $pending->shouldReceive('send')->once();
+    Mail::shouldReceive('to')->with($bad->email)->once()->andThrow(new RuntimeException('Mailbox unavailable'));
+    Mail::shouldReceive('to')->with($good->email)->once()->andReturn($pending);
+
+    $this->actingAs(publicFormAdmin())
+        ->postJson(route('public-forms.admin.responses.resend-confirmations', 'ld-survey-2026'))
+        ->assertExactJson(['sent' => 1, 'failed' => 1, 'last_id' => $good->id, 'remaining' => 0, 'problem' => null]);
+
+    expect($bad->fresh()->confirmation_sent_at)->toBeNull()
+        ->and($good->fresh()->confirmation_sent_at)->not->toBeNull();
+});
+
+test('Resend All stops and gives the reason when the mail server keeps failing', function () {
+    PublicFormResponse::factory()->count(6)->create(['confirmation_sent_at' => null]);
+    Mail::shouldReceive('to')->times(PublicFormConfirmation::MAX_FAILURES_IN_A_ROW)->andThrow(new RuntimeException("Daily user sending limit exceeded\nmore details"));
+
+    $this->actingAs(publicFormAdmin())
+        ->postJson(route('public-forms.admin.responses.resend-confirmations', 'ld-survey-2026'))
+        ->assertOk()
+        ->assertJson(['sent' => 0, 'failed' => 3, 'remaining' => 3, 'problem' => 'Daily user sending limit exceeded']);
+
+    expect(PublicFormResponse::whereNull('confirmation_sent_at')->count())->toBe(6);
+});
+
+test('two admins cannot run Resend All on the same form at the same moment', function () {
+    Mail::fake();
+    PublicFormResponse::factory()->create(['confirmation_sent_at' => null]);
+    $lock = Cache::lock('public-form-resend:'.surveyForm()->id, 120);
+    $lock->get();
+    $link = route('public-forms.admin.responses.resend-confirmations', 'ld-survey-2026');
+
+    $this->actingAs(publicFormAdmin())->postJson($link)->assertConflict();
+    Mail::assertNothingSent();
+
+    $lock->release();
+    $this->actingAs(publicFormAdmin())->postJson($link)->assertOk()->assertJson(['sent' => 1]);
+});
+
+test('only admins can use Resend All', function () {
+    Mail::fake();
+    PublicFormResponse::factory()->create(['confirmation_sent_at' => null]);
+    $link = route('public-forms.admin.responses.resend-confirmations', 'ld-survey-2026');
+
+    $this->post($link)->assertRedirect(route('login'));
+    $this->actingAs(publicFormAdmin('user'))->postJson($link)->assertForbidden();
+    $this->actingAs(publicFormAdmin())->postJson(route('public-forms.admin.responses.resend-confirmations', 'does-not-exist'))->assertNotFound();
+
+    Mail::assertNothingSent();
 });
 
 test('only admins can resend a confirmation email, and only through its own form', function () {
