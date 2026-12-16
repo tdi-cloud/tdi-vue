@@ -127,8 +127,10 @@ class PublicFormAdminController extends Controller
         $form = PublicForm::findBySlugOrFail($slug);
         $definition = $form->definition();
         $search = trim($request->string('search')->toString());
+        $emailNotSent = $request->boolean('email_not_sent');
 
-        $responses = PublicFormResponse::where('form_slug', $slug)
+        $responsesQuery = PublicFormResponse::where('form_slug', $slug)
+            ->when($emailNotSent, fn ($query) => $query->whereNull('confirmation_sent_at'))
             ->when($search !== '', function ($query) use ($search) {
                 $query->where(function ($inner) use ($search) {
                     $inner->where('full_name', 'like', "%{$search}%")
@@ -139,8 +141,17 @@ class PublicFormAdminController extends Controller
                 });
             })
             ->latest()
-            ->latest('id')
-            ->paginate(LiteMode::perPage($request, 15))
+            ->latest('id');
+
+        $perPage = LiteMode::perPage($request, 15);
+        $responses = (clone $responsesQuery)->paginate($perPage);
+
+        // The last page can disappear, e.g. after resending or deleting the only response on it.
+        if ($responses->currentPage() > $responses->lastPage()) {
+            $responses = $responsesQuery->paginate($perPage, page: $responses->lastPage());
+        }
+
+        $responses = $responses
             ->withQueryString()
             ->through(function (PublicFormResponse $response) use ($form, $definition) {
                 $response->setRelation('form', $form);
@@ -170,7 +181,7 @@ class PublicFormAdminController extends Controller
             'sections' => $definition->sections(),
             'editor' => $this->editorData($form),
             'responses' => $responses,
-            'filters' => ['search' => $search],
+            'filters' => ['search' => $search, 'email_not_sent' => $emailNotSent],
             'stats' => [
                 'total' => $total,
                 'emails_not_sent' => PublicFormResponse::where('form_slug', $slug)->whereNull('confirmation_sent_at')->count(),

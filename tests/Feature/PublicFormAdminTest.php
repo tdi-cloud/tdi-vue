@@ -600,6 +600,50 @@ test('a form with responses cannot be deleted', function () {
         ->and(PublicFormResponse::count())->toBe(1);
 });
 
+test('the responses can be narrowed to the ones whose confirmation email did not go out', function () {
+    $sent = PublicFormResponse::factory()->create(['full_name' => 'Maria Santos', 'confirmation_sent_at' => now()]);
+    $older = PublicFormResponse::factory()->create(['full_name' => 'Pedro Santos', 'confirmation_sent_at' => null, 'created_at' => now()->subDay()]);
+    $newer = PublicFormResponse::factory()->create(['full_name' => 'Ana Reyes', 'confirmation_sent_at' => null]);
+    // Another form's unsent email stays out of this form's list.
+    PublicFormResponse::factory()->create(['form_slug' => PublicForm::factory()->create()->slug, 'confirmation_sent_at' => null]);
+
+    $ids = function (array $query) {
+        $ids = [];
+        $this->actingAs(publicFormAdmin())
+            ->get(route('public-forms.admin.show', ['slug' => 'ld-survey-2026', 'tab' => 'responses', ...$query]))
+            ->assertOk()
+            ->assertInertia(function ($page) use (&$ids, $query) {
+                $page->where('filters.email_not_sent', isset($query['email_not_sent']))->where('stats.emails_not_sent', 2);
+                $ids = array_column($page->toArray()['props']['responses']['data'], 'id');
+            });
+
+        return $ids;
+    };
+
+    expect($ids([]))->toEqualCanonicalizing([$sent->id, $older->id, $newer->id])
+        ->and($ids(['email_not_sent' => 1]))->toBe([$newer->id, $older->id])
+        ->and($ids(['email_not_sent' => 1, 'search' => 'Santos']))->toBe([$older->id]);
+});
+
+test('a page of responses that no longer exists shows the last page instead of an empty list', function () {
+    $left = PublicFormResponse::factory()->create(['confirmation_sent_at' => null]);
+    $page = ['slug' => 'ld-survey-2026', 'tab' => 'responses', 'email_not_sent' => 1, 'per_page' => 1, 'page' => 2];
+
+    $this->actingAs(publicFormAdmin())
+        ->get(route('public-forms.admin.show', $page))
+        ->assertInertia(fn ($inertia) => $inertia
+            ->where('responses.current_page', 1)
+            ->where('responses.last_page', 1)
+            ->where('responses.data.0.id', $left->id)
+        );
+
+    $left->update(['confirmation_sent_at' => now()]);
+
+    $this->actingAs(publicFormAdmin())
+        ->get(route('public-forms.admin.show', $page))
+        ->assertInertia(fn ($inertia) => $inertia->has('responses.data', 0)->where('responses.current_page', 1));
+});
+
 test('admins can resend a confirmation email that did not go out', function () {
     Mail::fake();
     $this->freezeSecond();

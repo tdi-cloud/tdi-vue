@@ -35,6 +35,7 @@ import {
     LayoutDashboard,
     ListChecks,
     LoaderCircle,
+    MailCheck,
     MailWarning,
     PanelTop,
     Pencil,
@@ -92,7 +93,7 @@ const props = defineProps<{
         total: number;
         links: { url: string | null; label: string; active: boolean }[];
     };
-    filters: { search: string };
+    filters: { search: string; email_not_sent: boolean };
     stats: { total: number; emails_not_sent: number };
     /** The regions with responses, for the CSV download. */
     responseRegions: ResponseRegion[];
@@ -363,18 +364,33 @@ async function deleteForm(): Promise<void> {
 /* ── Responses ────────────────────────────────────────────────────────────── */
 
 const search = ref(props.filters.search ?? '');
+/** Lists only the responses whose confirmation email didn't go out. */
+const emailNotSentOnly = ref(props.filters.email_not_sent);
 let debounce: ReturnType<typeof setTimeout>;
+
+function loadResponses(): void {
+    clearTimeout(debounce);
+    router.get(
+        route('public-forms.admin.show', props.form.slug),
+        { search: search.value.trim() || undefined, email_not_sent: emailNotSentOnly.value ? 1 : undefined, tab: 'responses' },
+        { preserveScroll: true, preserveState: true, replace: true, only: ['responses', 'filters'] },
+    );
+}
 
 watch(search, () => {
     clearTimeout(debounce);
-    debounce = setTimeout(() => {
-        router.get(
-            route('public-forms.admin.show', props.form.slug),
-            { search: search.value.trim() || undefined, tab: 'responses' },
-            { preserveScroll: true, preserveState: true, replace: true, only: ['responses', 'filters'] },
-        );
-    }, 350);
+    debounce = setTimeout(loadResponses, 350);
 });
+
+// After the search's watcher, so changing both at once loads the list only once.
+watch(emailNotSentOnly, loadResponses);
+
+/** From the "Emails not sent" count in the header: all of them, without an earlier search. */
+function showEmailsNotSent(): void {
+    tab.value = 'responses';
+    search.value = '';
+    emailNotSentOnly.value = true;
+}
 
 const downloadOpen = ref(false);
 
@@ -461,10 +477,18 @@ async function deleteResponse(response: ResponseRow): Promise<void> {
                             <p class="text-2xl font-extrabold tabular-nums leading-none">{{ stats.total.toLocaleString() }}</p>
                             <p class="mt-1 text-[11px] uppercase tracking-wide text-white/80">{{ stats.total === 1 ? 'Response' : 'Responses' }}</p>
                         </div>
-                        <div v-if="stats.emails_not_sent" class="rounded-xl bg-amber-400/25 px-4 py-2.5">
-                            <p class="text-2xl font-extrabold tabular-nums leading-none">{{ stats.emails_not_sent.toLocaleString() }}</p>
-                            <p class="mt-1 text-[11px] uppercase tracking-wide text-white/80">Emails not sent</p>
-                        </div>
+                        <button
+                            v-if="stats.emails_not_sent"
+                            type="button"
+                            class="rounded-xl bg-amber-400/25 px-4 py-2.5 text-left transition-colors hover:bg-amber-400/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                            title="Show the responses whose confirmation email didn't go out"
+                            @click="showEmailsNotSent"
+                        >
+                            <span class="block text-2xl font-extrabold tabular-nums leading-none">{{ stats.emails_not_sent.toLocaleString() }}</span>
+                            <span class="mt-1 flex items-center gap-0.5 text-[11px] uppercase tracking-wide text-white/80">
+                                Emails not sent <ChevronRight class="h-3 w-3" aria-hidden="true" />
+                            </span>
+                        </button>
                     </div>
                 </div>
             </div>
@@ -855,15 +879,55 @@ async function deleteResponse(response: ResponseRow): Promise<void> {
                     </div>
                 </div>
 
+                <div
+                    v-if="stats.emails_not_sent || emailNotSentOnly"
+                    class="flex flex-wrap items-center gap-1.5"
+                    role="radiogroup"
+                    aria-label="Responses to show"
+                >
+                    <button
+                        v-for="choice in [
+                            { value: false, label: 'All', count: stats.total },
+                            { value: true, label: 'Email not sent', count: stats.emails_not_sent },
+                        ]"
+                        :key="choice.label"
+                        type="button"
+                        role="radio"
+                        :aria-checked="emailNotSentOnly === choice.value"
+                        class="rounded-full border px-3 py-1 text-xs font-semibold transition-colors"
+                        :class="
+                            emailNotSentOnly === choice.value
+                                ? 'border-blue-600 bg-blue-600 text-white'
+                                : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                        "
+                        @click="emailNotSentOnly = choice.value"
+                    >
+                        {{ choice.label }} ({{ choice.count.toLocaleString() }})
+                    </button>
+                </div>
+
                 <DownloadResponsesDialog v-model:open="downloadOpen" :form-slug="form.slug" :regions="responseRegions" />
 
                 <SearchEmptyState
                     v-if="!responses.data.length && search.trim()"
                     class="rounded-2xl border border-dashed"
                     :query="search"
-                    description="No response matches that name, code, email or office."
+                    :description="
+                        emailNotSentOnly
+                            ? 'No response with an unsent email matches that name, code, email or office.'
+                            : 'No response matches that name, code, email or office.'
+                    "
+                    :next-steps="emailNotSentOnly ? [{ label: 'Search all responses', onClick: () => (emailNotSentOnly = false) }] : []"
                     @clear-filters="search = ''"
                     @search="search = $event"
+                />
+                <EmptyState
+                    v-else-if="!responses.data.length && emailNotSentOnly"
+                    :icon="MailCheck"
+                    class="rounded-2xl border border-dashed"
+                    title="No unsent emails"
+                    description="Every response to this form got its confirmation email."
+                    :action="{ label: 'Show all responses', onClick: () => (emailNotSentOnly = false) }"
                 />
                 <EmptyState
                     v-else-if="!responses.data.length"
