@@ -133,6 +133,17 @@ export interface DashboardCountRow {
     percent: number;
 }
 
+/** How many of a group's employees have answered. The two percentages add up to 100. */
+export interface DashboardResponseRate {
+    label: string;
+    /** Everyone of the group in the current employee list. */
+    employees: number;
+    responded: number;
+    not_responded: number;
+    percent: number;
+    not_responded_percent: number;
+}
+
 /** A one-line reading of a question; `emphasis` are the parts of `text` to show in bold. */
 export interface DashboardTakeaway {
     text: string;
@@ -237,7 +248,12 @@ export interface FormDashboardData {
     };
     timeline: { date: string; label: string; count: number; total: number }[];
     profile: {
-        regions: DashboardCountRow[];
+        regions: {
+            rows: DashboardResponseRate[];
+            total: DashboardResponseRate;
+            /** Responses from people who are no longer in the employee list, so not in the rates. */
+            unlisted: number;
+        };
         offices: DashboardCountRow[];
         sex: DashboardCountRow[];
         plantilla_status: DashboardCountRow[];

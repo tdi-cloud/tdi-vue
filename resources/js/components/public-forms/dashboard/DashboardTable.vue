@@ -6,6 +6,8 @@ defineProps<{
     rows: Record<string, string | number | null>[];
     /** For long lists: at most about 28rem tall, scrolling inside with the header in view. Prints in full. */
     capHeight?: boolean;
+    /** For tables with several columns: less padding, and headings may take two lines. */
+    compact?: boolean;
 }>();
 </script>
 
@@ -36,8 +38,12 @@ defineProps<{
                         v-for="column in columns"
                         :key="column.key"
                         scope="col"
-                        class="px-3 py-2 font-semibold"
-                        :class="column.numeric ? 'whitespace-nowrap text-right' : ''"
+                        class="py-2 font-semibold"
+                        :class="[
+                            compact ? 'px-2' : 'px-3',
+                            column.numeric ? 'text-right' : '',
+                            column.numeric && !compact ? 'whitespace-nowrap' : '',
+                        ]"
                     >
                         {{ column.label }}
                     </th>
@@ -48,8 +54,8 @@ defineProps<{
                     <td
                         v-for="column in columns"
                         :key="column.key"
-                        class="px-3 py-1.5 align-top"
-                        :class="column.numeric ? 'whitespace-nowrap text-right tabular-nums' : 'break-words'"
+                        class="py-1.5 align-top"
+                        :class="[compact ? 'px-2' : 'px-3', column.numeric ? 'whitespace-nowrap text-right tabular-nums' : 'break-words']"
                     >
                         {{ row[column.key] ?? '—' }}
                     </td>

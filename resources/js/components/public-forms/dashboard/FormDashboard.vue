@@ -217,7 +217,7 @@ const questionCount = computed(() => props.dashboard?.sections.reduce((sum, sect
                         <h2 id="pf-dashboard-profile" class="text-base font-extrabold tracking-tight text-foreground">Who responded</h2>
                         <span class="h-px flex-1 bg-gradient-to-r from-[#b8860b]/60 to-transparent" aria-hidden="true" />
                     </div>
-                    <DashboardProfile :profile="dashboard.profile" />
+                    <DashboardProfile :profile="dashboard.profile" :dates-picked="!!(dashboard.filters.from || dashboard.filters.to)" />
                 </section>
 
                 <section class="flex flex-col gap-5" aria-labelledby="pf-dashboard-questions">

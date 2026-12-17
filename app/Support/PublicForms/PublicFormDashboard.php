@@ -5,6 +5,7 @@ namespace App\Support\PublicForms;
 use App\Models\PublicForm;
 use App\Models\PublicFormResponse;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Str;
 
@@ -20,6 +21,9 @@ use Illuminate\Support\Str;
  *
  * @phpstan-type Filters array{region: string|null, office: string|null, from: string|null, to: string|null}
  * @phpstan-type CountRow array{label: string, count: int, percent: float}
+ *
+ * @phpstan-import-type ResponseRate from PublicFormNonRespondents
+ *
  * @phpstan-type Takeaway array{text: string, emphasis: list<string>}
  * @phpstan-type OptionRow array{value: string, label: string, score: int|null, exclusive: bool, is_other: bool, removed: bool, count: int, percent: float, rank_counts: list<int>, first_count: int, weighted_score: int}
  * @phpstan-type QuestionSummary array{
@@ -75,7 +79,7 @@ class PublicFormDashboard
      *     status: array{state: string, label: string, detail: string, closes_at: string|null, days_left: int|null},
      *     overview: array{total: int, all_responses: int, today: int, last_7_days: int, previous_7_days: int, first_response_at: string|null, latest_response_at: string|null, latest_response_ago: string|null, regions: int, offices: int, emails_pending: int},
      *     timeline: list<array{date: string, label: string, count: int, total: int}>,
-     *     profile: array{regions: list<CountRow>, offices: list<CountRow>, sex: list<CountRow>, plantilla_status: list<CountRow>, salary_grade: list<CountRow>},
+     *     profile: array{regions: array{rows: list<ResponseRate>, total: ResponseRate, unlisted: int}, offices: list<CountRow>, sex: list<CountRow>, plantilla_status: list<CountRow>, salary_grade: list<CountRow>},
      *     sections: list<array{key: string, title: string, audience: string|null, questions: list<QuestionSummary>}>,
      *     removed_questions: list<QuestionSummary>
      * }
@@ -191,7 +195,7 @@ class PublicFormDashboard
             ],
             'timeline' => $this->timeline($perDay, $firstAt, $latestAt, $filters),
             'profile' => [
-                'regions' => $this->countRows($this->sortByCount($profile['regions']), $total),
+                'regions' => $this->regionRates($filters),
                 'offices' => $this->countRows($this->sortByCount($profile['offices']), $total),
                 'sex' => $this->countRows($this->sexOrder($profile['sex']), $total),
                 'plantilla_status' => $this->countRows($this->alphabetical($profile['plantilla_status']), $total),
@@ -199,6 +203,26 @@ class PublicFormDashboard
             ],
             'sections' => $this->sections($definition, array_values(array_filter($summaries, fn (array $summary) => ! $summary['removed']))),
             'removed_questions' => array_values(array_filter($summaries, fn (array $summary) => $summary['removed'])),
+        ];
+    }
+
+    /**
+     * How much of each region has answered, out of its employees in HR's
+     * current list. `unlisted` counts the responses left out of it because the
+     * person is no longer in that list.
+     *
+     * @param  Filters  $filters
+     * @return array{rows: list<ResponseRate>, total: ResponseRate, unlisted: int}
+     */
+    private function regionRates(array $filters): array
+    {
+        return [
+            ...(new PublicFormNonRespondents($this->form))->responseRatesByRegion($filters),
+            'unlisted' => $this->responsesQuery($filters)
+                ->whereNotExists(fn (QueryBuilder $employees) => $employees->selectRaw('1')
+                    ->from('employees')
+                    ->whereColumn('employees.EMPCODE', 'public_form_responses.empcode'))
+                ->count(),
         ];
     }
 

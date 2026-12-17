@@ -8,10 +8,12 @@ use App\Models\User;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Query\Builder as QueryBuilder;
+use Illuminate\Support\Carbon;
 
 /**
  * The employees in the employee list who have not answered a public form yet,
- * for the "Not Yet Responded" tab and its CSV.
+ * for the "Not Yet Responded" tab and its CSV, and how much of each region has
+ * answered, for the Dashboard tab.
  *
  * Matched by EMPCODE against HR's current employee list, so someone who
  * answered and has since left is not counted, and a new hire shows up as
@@ -19,11 +21,14 @@ use Illuminate\Database\Query\Builder as QueryBuilder;
  *
  * @phpstan-type Filters array{search: string|null, region: string|null, office: string|null}
  * @phpstan-type EmployeeRow array{empcode: string, name: string, position: string|null, office_division: string|null, region: string|null, email: string|null}
+ * @phpstan-type ResponseRate array{label: string, employees: int, responded: int, not_responded: int, percent: float, not_responded_percent: float}
  */
 final class PublicFormNonRespondents
 {
     /** The page number's query string key, apart from the Responses list's "page". */
     public const PAGE_NAME = 'nr_page';
+
+    private const NOT_STATED = 'Not stated';
 
     public function __construct(private readonly PublicForm $form) {}
 
@@ -56,6 +61,35 @@ final class PublicFormNonRespondents
                 ->paginate($perPage, pageName: self::PAGE_NAME)
                 ->withQueryString()
                 ->through(fn (Employee $employee) => $this->row($employee)),
+        ];
+    }
+
+    /**
+     * How many of each region's employees have answered, highest rate first,
+     * and the same for all of them together. Every region in the employee list
+     * is included, even with no answer yet. With dates (Y-m-d), only the
+     * answers sent on those dates count.
+     *
+     * @param  array{region: string|null, office: string|null, from: string|null, to: string|null}  $filters
+     * @return array{rows: list<ResponseRate>, total: ResponseRate}
+     */
+    public function responseRatesByRegion(array $filters): array
+    {
+        $employees = $this->countByRegion($this->employeesInScope($filters));
+        $notResponded = $this->countByRegion($this->withoutResponse($this->employeesInScope($filters), $filters['from'], $filters['to']));
+
+        $rows = [];
+
+        foreach ($employees as $region => $count) {
+            $rows[] = $this->responseRate((string) $region, $count, $notResponded[$region] ?? 0);
+        }
+
+        usort($rows, fn (array $a, array $b) => [$a['label'] === self::NOT_STATED, -$a['percent'], -$a['employees']] <=> [$b['label'] === self::NOT_STATED, -$b['percent'], -$b['employees']]
+            ?: strnatcasecmp($a['label'], $b['label']));
+
+        return [
+            'rows' => $rows,
+            'total' => $this->responseRate('All regions', array_sum($employees), array_sum($notResponded)),
         ];
     }
 
@@ -107,7 +141,7 @@ final class PublicFormNonRespondents
      * Everyone in the employee list (with an EMPCODE) in the region and
      * office/division picked.
      *
-     * @param  Filters  $filters
+     * @param  array{region: string|null, office: string|null, ...}  $filters
      * @return Builder<Employee>
      */
     private function employeesInScope(array $filters): Builder
@@ -120,17 +154,63 @@ final class PublicFormNonRespondents
     }
 
     /**
+     * Leaves out the employees who have answered (on the dates given, if any).
+     *
      * @param  Builder<Employee>  $query
      * @return Builder<Employee>
      */
-    private function withoutResponse(Builder $query): Builder
+    private function withoutResponse(Builder $query, ?string $from = null, ?string $to = null): Builder
     {
-        return $query->whereNotExists(function (QueryBuilder $responses) {
+        return $query->whereNotExists(function (QueryBuilder $responses) use ($from, $to) {
             $responses->selectRaw('1')
                 ->from('public_form_responses')
                 ->where('public_form_responses.form_slug', $this->form->slug)
-                ->whereColumn('public_form_responses.empcode', 'employees.EMPCODE');
+                ->whereColumn('public_form_responses.empcode', 'employees.EMPCODE')
+                ->when($from, fn (QueryBuilder $query, string $date) => $query->where('public_form_responses.created_at', '>=', Carbon::parse($date)->startOfDay()))
+                ->when($to, fn (QueryBuilder $query, string $date) => $query->where('public_form_responses.created_at', '<=', Carbon::parse($date)->endOfDay()));
         });
+    }
+
+    /**
+     * @param  Builder<Employee>  $query
+     * @return array<array-key, int>
+     */
+    private function countByRegion(Builder $query): array
+    {
+        $counts = [];
+
+        foreach ($query->toBase()->select('REGION as region')->selectRaw('COUNT(*) as employees')->groupBy('REGION')->get() as $row) {
+            $region = $this->text($row->region) ?? self::NOT_STATED;
+            $counts[$region] = ($counts[$region] ?? 0) + (int) $row->employees;
+        }
+
+        return $counts;
+    }
+
+    /**
+     * Rounded to one decimal, but 100% only when everyone has answered and 0%
+     * only when no one has; the two percentages always add up to 100.
+     *
+     * @return ResponseRate
+     */
+    private function responseRate(string $label, int $employees, int $notResponded): array
+    {
+        $responded = $employees - $notResponded;
+
+        $percent = match (true) {
+            $responded === 0 => 0.0,
+            $notResponded === 0 => 100.0,
+            default => min(99.9, max(0.1, round($responded / $employees * 100, 1))),
+        };
+
+        return [
+            'label' => $label,
+            'employees' => $employees,
+            'responded' => $responded,
+            'not_responded' => $notResponded,
+            'percent' => $percent,
+            'not_responded_percent' => $employees === 0 ? 0.0 : round(100 - $percent, 1),
+        ];
     }
 
     /**

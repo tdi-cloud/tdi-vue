@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Middleware\HandleInertiaRequests;
+use App\Models\Employee;
 use App\Models\PublicForm;
 use App\Models\PublicFormQuestion;
 use App\Models\PublicFormResponse;
@@ -8,6 +9,7 @@ use App\Models\PublicFormSection;
 use App\Models\User;
 use App\Support\PublicForms\PublicFormDashboard;
 use App\Support\PublicForms\PublicFormDefinition;
+use Illuminate\Support\Str;
 
 function pfDashboardAdmin(string $access = 'admin'): User
 {
@@ -71,6 +73,28 @@ function pfDashboardRespond(PublicForm $form, array $answers, array $attributes 
         'answers' => $answers,
         'other_answers' => [],
     ], $attributes));
+}
+
+/**
+ * Adds `$count` people of a region to the employee list, and an answer from the first `$answered` of them.
+ *
+ * @param  array<string, mixed>  $response
+ */
+function pfDashboardRegion(PublicForm $form, string $region, int $count, int $answered, string $office = 'Training Division', array $response = []): void
+{
+    foreach (range(1, $count) as $number) {
+        $empcode = Str::slug("{$region} {$office} {$number}");
+
+        (new Employee)->forceFill([
+            'EMPCODE' => $empcode, 'OFFICE/DIVISION' => $office, 'LASTNAME' => 'Santos', 'FIRSTNAME' => 'Ana', 'MI' => '',
+            'POSITION' => 'Training Specialist I', 'SG' => '11', 'PLANTILLA STATUS' => 'Permanent', 'SEX' => 'F',
+            'REGION' => $region, 'OFFICE' => 'Regional Office', 'LOCATION' => 'Main', 'SECTION' => 'Training', 'UNIT' => 'Unit A',
+        ])->save();
+
+        if ($number <= $answered) {
+            pfDashboardRespond($form, ['format' => 'online'], ['empcode' => $empcode, 'region' => $region, 'office_division' => $office, ...$response]);
+        }
+    }
 }
 
 /**
@@ -301,11 +325,84 @@ test('the overview, the timeline and the respondent profile count every response
         ->and($summary['timeline'][0])->toBe(['date' => '2026-11-04', 'label' => 'Nov 4', 'count' => 1, 'total' => 1])
         ->and($summary['timeline'][7])->toBe(['date' => '2026-11-11', 'label' => 'Nov 11', 'count' => 1, 'total' => 2])
         ->and($summary['timeline'][10])->toBe(['date' => '2026-11-14', 'label' => 'Nov 14', 'count' => 2, 'total' => 4])
-        ->and(pfDashboardCounts($summary['profile']['regions']))->toBe(['NCR' => 3, 'Region VII' => 1])
-        ->and($summary['profile']['regions'][0]['percent'])->toBe(75.0)
         ->and(pfDashboardCounts($summary['profile']['sex']))->toBe(['Female' => 2, 'Male' => 1, 'Not stated' => 1])
         ->and(pfDashboardCounts($summary['profile']['plantilla_status']))->toBe(['Casual' => 1, 'Contractual' => 1, 'Permanent' => 2])
         ->and(pfDashboardCounts($summary['profile']['salary_grade']))->toBe(['SG 1–9' => 1, 'SG 10–17' => 0, 'SG 18–23' => 1, 'SG 24+' => 1, 'Not stated' => 1]);
+});
+
+test('each region shows how many of its own employees responded and how many did not', function () {
+    $form = pfDashboardForm();
+    pfDashboardRegion($form, 'R3', 4, 4);
+    pfDashboardRegion($form, 'R2', 8, 5);
+    pfDashboardRegion($form, 'BARMM', 3, 0);
+    // Answered, but no longer in the employee list.
+    pfDashboardRespond($form, ['format' => 'online'], ['region' => 'R3']);
+    // An answer to another form doesn't count.
+    pfDashboardRespond(PublicForm::factory()->create(), [], ['empcode' => 'barmm-training-division-1', 'region' => 'BARMM']);
+
+    $summary = pfDashboardSummary($form);
+
+    expect($summary['overview']['total'])->toBe(10)
+        ->and($summary['profile']['regions'])->toBe([
+            'rows' => [
+                // Everyone in R3 responded: 100%, though they are only part of all the responses.
+                ['label' => 'R3', 'employees' => 4, 'responded' => 4, 'not_responded' => 0, 'percent' => 100.0, 'not_responded_percent' => 0.0],
+                ['label' => 'R2', 'employees' => 8, 'responded' => 5, 'not_responded' => 3, 'percent' => 62.5, 'not_responded_percent' => 37.5],
+                ['label' => 'BARMM', 'employees' => 3, 'responded' => 0, 'not_responded' => 3, 'percent' => 0.0, 'not_responded_percent' => 100.0],
+            ],
+            'total' => ['label' => 'All regions', 'employees' => 15, 'responded' => 9, 'not_responded' => 6, 'percent' => 60.0, 'not_responded_percent' => 40.0],
+            'unlisted' => 1,
+        ]);
+});
+
+test('the region percentages follow the region, office and date filters', function () {
+    $form = pfDashboardForm();
+    pfDashboardRegion($form, 'R3', 2, 2);
+    pfDashboardRegion($form, 'R3', 3, 1, 'Bulacan PO', ['created_at' => now()->subDays(20)]);
+    pfDashboardRegion($form, 'R2', 2, 1);
+
+    $rates = fn (array $filters) => collect(pfDashboardSummary($form, $filters)['profile']['regions']['rows'])
+        ->mapWithKeys(fn (array $row) => [$row['label'] => [$row['employees'], $row['responded'], $row['not_responded']]])
+        ->all();
+
+    expect($rates([]))->toBe(['R3' => [5, 3, 2], 'R2' => [2, 1, 1]])
+        ->and($rates(['region' => 'R3']))->toBe(['R3' => [5, 3, 2]])
+        ->and($rates(['office' => 'Training Division']))->toBe(['R3' => [2, 2, 0], 'R2' => [2, 1, 1]])
+        ->and($rates(['from' => now()->subDays(5)->toDateString()]))->toBe(['R2' => [2, 1, 1], 'R3' => [5, 2, 3]])
+        ->and($rates(['to' => now()->subDays(5)->toDateString()]))->toBe(['R3' => [5, 1, 4], 'R2' => [2, 0, 2]]);
+});
+
+test('a region is at 100% only when every employee responded, and at 0% only when no one did', function () {
+    $form = pfDashboardForm();
+    $employee = fn (string $region, int $number) => [
+        'EMPCODE' => "{$region}-{$number}", 'OFFICE/DIVISION' => 'Training Division', 'LASTNAME' => 'Santos', 'FIRSTNAME' => 'Ana', 'MI' => '',
+        'POSITION' => 'Training Specialist I', 'SG' => '11', 'PLANTILLA STATUS' => 'Permanent', 'SEX' => 'F',
+        'REGION' => $region, 'OFFICE' => 'Regional Office', 'LOCATION' => 'Main', 'SECTION' => 'Training', 'UNIT' => 'Unit A',
+    ];
+    $response = PublicFormResponse::factory()->raw(['form_slug' => $form->slug]);
+
+    foreach (['Almost' => 2500, 'Barely' => 1] as $region => $answered) {
+        foreach (array_chunk(range(1, 2501), 50) as $numbers) {
+            Employee::query()->insert(array_map(fn (int $number) => $employee($region, $number), $numbers));
+        }
+
+        foreach (array_chunk(range(1, $answered), 50) as $numbers) {
+            PublicFormResponse::query()->insert(array_map(fn (int $number) => [
+                ...$response,
+                'empcode' => "{$region}-{$number}",
+                'region' => $region,
+                'employee' => '{}',
+                'answers' => '{}',
+                'other_answers' => '{}',
+                'created_at' => now(),
+            ], $numbers));
+        }
+    }
+
+    $rows = pfDashboardSummary($form)['profile']['regions']['rows'];
+
+    expect($rows[0])->toMatchArray(['label' => 'Almost', 'not_responded' => 1, 'percent' => 99.9, 'not_responded_percent' => 0.1])
+        ->and($rows[1])->toMatchArray(['label' => 'Barely', 'responded' => 1, 'percent' => 0.1, 'not_responded_percent' => 99.9]);
 });
 
 test('every office comes back, most responses first, with none added up as "Others"', function () {
@@ -412,7 +509,11 @@ test('a form without responses gets an empty but complete dashboard', function (
         'first_response_at' => null, 'latest_response_at' => null,
     ])
         ->and($summary['timeline'])->toBe([])
-        ->and($summary['profile']['regions'])->toBe([])
+        ->and($summary['profile']['regions'])->toBe([
+            'rows' => [],
+            'total' => ['label' => 'All regions', 'employees' => 0, 'responded' => 0, 'not_responded' => 0, 'percent' => 0.0, 'not_responded_percent' => 0.0],
+            'unlisted' => 0,
+        ])
         ->and(pfDashboardCounts($summary['profile']['sex']))->toBe(['Female' => 0, 'Male' => 0])
         ->and($summary['profile']['salary_grade'])->toHaveCount(5)
         ->and($summary['sections'])->toHaveCount(2)
